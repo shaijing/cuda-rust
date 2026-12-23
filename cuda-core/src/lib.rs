@@ -22,6 +22,8 @@ pub mod launch;
 mod launch_raw;
 pub mod memory;
 pub mod module;
+#[cfg(feature = "nvrtc")]
+pub mod nvrtc;
 pub mod peer;
 pub mod pinned_host_buffer;
 mod runtime;

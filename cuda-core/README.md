@@ -39,6 +39,47 @@ or `Tensor::as_buffer` / `TensorView::as_buffer` for contiguous borrowed kernel
 arguments. Ownership transfer requires unique storage; borrowed slices preserve
 their byte offset and reject strided layouts.
 
+## Runtime compilation with NVRTC
+
+Enable the `nvrtc` feature on `cuda-core` to compile CUDA C++ from memory.
+It enables `cuda-bindings/nvrtc` and requires `nvrtc.h` at build time.
+The NVRTC shared library loads on first use. Compilation works without
+creating a GPU context.
+
+```rust
+use cuda_core::{Context, nvrtc::{compile_ptx_with_opts, CompileOptions}};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let src = r#"
+        extern "C" __global__ void fill(int *out) {
+            out[threadIdx.x] = VALUE;
+        }
+    "#;
+    let opts = CompileOptions {
+        name: Some("fill.cu".into()),
+        options: vec!["-DVALUE=42".into()],
+        ..Default::default()
+    };
+    let ptx = compile_ptx_with_opts(src, opts)?;
+    let ctx = Context::new(0)?;
+    let module = ptx.load(&ctx)?;
+    let _fill = module.load_function("fill")?;
+    Ok(())
+}
+```
+
+Use `compile_ptx(src)` for default options. The returned `Ptx` exposes
+`as_str()` without a trailing NUL. For a native image, use
+`compile_cubin(src, "sm_89")` with the target device's real architecture,
+or set `CompileOptions::arch` for `compile_cubin_with_opts`. Both image
+types support `load(&ctx)`. A virtual target such as `compute_89` produces
+no CUBIN. Compiler diagnostics are available through `CompileError::log()`.
+
+The compiler handle is released automatically. Launching a dynamically
+compiled kernel still requires the caller to uphold the argument, lifetime
+and launch contracts of `launch_kernel_on_stream`. See
+[`tests/nvrtc.rs`](tests/nvrtc.rs) for a complete launch using both images.
+
 # Testing
 
 Run the crate tests with:
@@ -46,3 +87,7 @@ Run the crate tests with:
 ```bash
 cargo test -p cuda-core
 ```
+
+Run the NVRTC integration tests with `cargo test -p cuda-core --features nvrtc --test nvrtc`.
+The compilation cases use NVRTC when available. The launch test also requires
+a CUDA device.

@@ -30,6 +30,7 @@ oxide-artifacts = { version = "0.2.1", features = ["object-read"] }
 trybuild = "1"
 
 [features]
+nvrtc = ["cuda-bindings/nvrtc"]
 # Nightly-only: DeviceCopy for the unstable f16 primitive.
 f16 = []
 
