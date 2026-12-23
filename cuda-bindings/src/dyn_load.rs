@@ -4,9 +4,10 @@
 //! Runtime loading policy for CUDA libraries.
 //!
 //! Bindgen-generated wrappers own the ABI surface and function signatures.
-//! This module only chooses library names, caches the generated wrappers, and
+//! This module uses the shared registry, caches the generated wrappers, and
 //! exposes the stable flat free-function API used throughout the workspace.
 
+use crate::loader::LibraryId;
 use std::sync::OnceLock;
 
 #[allow(unused_imports)]
@@ -21,6 +22,16 @@ pub enum DynLoadError {
         names: &'static [&'static str],
         source: libloading::Error,
     },
+    WheelMissing {
+        soname: &'static str,
+    },
+    WheelConflict {
+        soname: &'static str,
+    },
+    WheelLoadFailed {
+        path: std::path::PathBuf,
+        source: libloading::Error,
+    },
     RuntimeTooOld {
         compile_version: u32,
         runtime_version: u32,
@@ -32,6 +43,15 @@ impl std::fmt::Display for DynLoadError {
         match self {
             DynLoadError::LoadFailed { names, source } => {
                 write!(f, "failed to load any of {names:?}: {source}")
+            }
+            Self::WheelMissing { soname } => {
+                write!(f, "{soname} not found in the configured wheel directories")
+            }
+            Self::WheelConflict { soname } => {
+                write!(f, "loaded {soname} does not match the configured wheel")
+            }
+            Self::WheelLoadFailed { path, source } => {
+                write!(f, "failed to load {}: {source}", path.display())
             }
             DynLoadError::RuntimeTooOld {
                 compile_version,
@@ -53,86 +73,32 @@ impl std::fmt::Display for DynLoadError {
 impl std::error::Error for DynLoadError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            DynLoadError::LoadFailed { source, .. } => Some(source),
-            DynLoadError::RuntimeTooOld { .. } => None,
+            Self::LoadFailed { source, .. } | Self::WheelLoadFailed { source, .. } => Some(source),
+            Self::RuntimeTooOld { .. } | Self::WheelMissing { .. } | Self::WheelConflict { .. } => {
+                None
+            }
         }
     }
 }
 
-#[cfg(target_os = "linux")]
-const CUDA_LIB_NAMES: &[&str] = &[
-    "libcuda.so.1",
-    "/usr/lib/wsl/lib/libcuda.so.1",
-    "libcuda.so",
-    "/usr/lib/wsl/lib/libcuda.so",
-    "/usr/lib/x86_64-linux-gnu/libcuda.so.1",
-];
-#[cfg(target_os = "macos")]
-const CUDA_LIB_NAMES: &[&str] = &["libcuda.dylib"];
-#[cfg(target_os = "windows")]
-const CUDA_LIB_NAMES: &[&str] = &["nvcuda.dll"];
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-const CUDA_LIB_NAMES: &[&str] = &["libcuda.so"];
-
-#[cfg(target_os = "linux")]
-const CURAND_LIB_NAMES: &[&str] = &["libcurand.so.10", "libcurand.so"];
-#[cfg(target_os = "macos")]
-const CURAND_LIB_NAMES: &[&str] = &["libcurand.dylib"];
-#[cfg(target_os = "windows")]
-const CURAND_LIB_NAMES: &[&str] = &["curand64_10.dll"];
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-const CURAND_LIB_NAMES: &[&str] = &["libcurand.so"];
-
-// The generated shims are `extern "C"`, so nothing reachable from them may
-// panic (unwinding out of extern "C" aborts). `load_api`'s expect below is
-// reachable from every shim; these make its precondition a compile-time
-// fact rather than a runtime hope.
-const _: () = assert!(!CUDA_LIB_NAMES.is_empty());
-const _: () = assert!(!CURAND_LIB_NAMES.is_empty());
-
-trait GeneratedApi: Sized {
-    unsafe fn open(path: &str) -> Result<Self, libloading::Error>;
-}
-
-impl GeneratedApi for GeneratedCudaDriverApi {
-    unsafe fn open(path: &str) -> Result<Self, libloading::Error> {
-        unsafe { Self::new(path) }
-    }
-}
-
-impl GeneratedApi for GeneratedCurandApi {
-    unsafe fn open(path: &str) -> Result<Self, libloading::Error> {
-        unsafe { Self::new(path) }
-    }
-}
-
-fn load_api<T: GeneratedApi>(names: &'static [&'static str]) -> Result<T, DynLoadError> {
-    let mut last_error = None;
-    for &name in names {
-        match unsafe { T::open(name) } {
-            Ok(api) => return Ok(api),
-            Err(error) => last_error = Some(error),
-        }
-    }
-
-    Err(DynLoadError::LoadFailed {
-        names,
-        source: last_error.expect("library candidate lists must be non-empty"),
+fn load_api<T>(
+    id: LibraryId,
+    bind: unsafe fn(libloading::Library) -> Result<T, libloading::Error>,
+) -> Result<T, DynLoadError> {
+    let library = id.open()?;
+    // SAFETY: each call pairs the registry entry with the ABI generated from
+    // that library's headers. Bindgen retains the selected handle in the API.
+    unsafe { bind(library) }.map_err(|source| DynLoadError::LoadFailed {
+        names: id.candidates(),
+        source,
     })
-}
-
-fn cached_api<T: GeneratedApi>(
-    slot: &'static OnceLock<Result<T, DynLoadError>>,
-    names: &'static [&'static str],
-) -> Result<&'static T, &'static DynLoadError> {
-    slot.get_or_init(|| load_api::<T>(names)).as_ref()
 }
 
 static CUDA_DRIVER: OnceLock<Result<GeneratedCudaDriverApi, DynLoadError>> = OnceLock::new();
 static CURAND: OnceLock<Result<GeneratedCurandApi, DynLoadError>> = OnceLock::new();
 
 fn load_and_verify_cuda_driver() -> Result<GeneratedCudaDriverApi, DynLoadError> {
-    let api = load_api::<GeneratedCudaDriverApi>(CUDA_LIB_NAMES)?;
+    let api = load_api(LibraryId::Driver, GeneratedCudaDriverApi::from_library)?;
 
     // Since CUDA 11, minor-version compatibility allows newer toolkits on
     // older same-major drivers, so only reject on a major-version mismatch.
@@ -161,7 +127,9 @@ fn cuda_driver() -> Result<&'static GeneratedCudaDriverApi, &'static DynLoadErro
 }
 
 fn curand_api() -> Result<&'static GeneratedCurandApi, &'static DynLoadError> {
-    cached_api(&CURAND, CURAND_LIB_NAMES)
+    CURAND
+        .get_or_init(|| load_api(LibraryId::Curand, GeneratedCurandApi::from_library))
+        .as_ref()
 }
 
 pub fn is_cuda_driver_available() -> bool {
@@ -188,7 +156,7 @@ include!(concat!(env!("OUT_DIR"), "/curand_shims.rs"));
 #[allow(unused_macros)]
 macro_rules! toolkit_api {
     ($module:ident, $api:ident, $loader:ident, $available:ident, $error:ident,
-     $lib:literal, $major:literal, $dll:literal $(, $extra:item)?) => {
+     $id:ident $(, $extra:item)?) => {
         #[allow(dead_code)]
         mod $module {
             use super::*;
@@ -201,25 +169,9 @@ macro_rules! toolkit_api {
             $($extra)?
         }
 
-        impl GeneratedApi for $module::$api {
-            unsafe fn open(path: &str) -> Result<Self, libloading::Error> {
-                unsafe { Self::new(path) }
-            }
-        }
-
         fn $loader() -> Result<&'static $module::$api, &'static DynLoadError> {
             static SLOT: OnceLock<Result<$module::$api, DynLoadError>> = OnceLock::new();
-            #[cfg(target_os = "windows")]
-            const NAMES: &[&str] = &[$dll];
-            #[cfg(target_os = "macos")]
-            const NAMES: &[&str] = &[concat!("lib", $lib, ".dylib")];
-            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-            const NAMES: &[&str] = &[
-                concat!("lib", $lib, ".so.", $major),
-                concat!("lib", $lib, ".so"),
-            ];
-            const _: () = assert!(!NAMES.is_empty());
-            cached_api(&SLOT, NAMES)
+            SLOT.get_or_init(|| load_api(LibraryId::$id, $module::$api::from_library)).as_ref()
         }
 
         pub fn $available() -> bool {
@@ -246,9 +198,7 @@ toolkit_api!(
     nvrtc_api,
     is_nvrtc_available,
     nvrtc_load_error,
-    "nvrtc",
-    13,
-    "nvrtc64_130_0.dll"
+    Nvrtc
 );
 
 #[cfg(feature = "cublas")]
@@ -258,9 +208,7 @@ toolkit_api!(
     cublas_api,
     is_cublas_available,
     cublas_load_error,
-    "cublas",
-    13,
-    "cublas64_13.dll"
+    Cublas
 );
 
 #[cfg(feature = "cublaslt")]
@@ -270,9 +218,7 @@ toolkit_api!(
     cublaslt_api,
     is_cublaslt_available,
     cublaslt_load_error,
-    "cublasLt",
-    13,
-    "cublasLt64_13.dll"
+    CublasLt
 );
 
 #[cfg(feature = "runtime")]
@@ -282,9 +228,7 @@ toolkit_api!(
     runtime_api,
     is_runtime_available,
     runtime_load_error,
-    "cudart",
-    13,
-    "cudart64_13.dll"
+    Runtime
 );
 
 #[cfg(feature = "cudnn")]
@@ -294,9 +238,7 @@ toolkit_api!(
     cudnn_api,
     is_cudnn_available,
     cudnn_load_error,
-    "cudnn",
-    9,
-    "cudnn64_9.dll"
+    Cudnn
 );
 
 #[cfg(feature = "nccl")]
@@ -306,9 +248,7 @@ toolkit_api!(
     nccl_api,
     is_nccl_available,
     nccl_load_error,
-    "nccl",
-    2,
-    "nccl.dll"
+    Nccl
 );
 
 #[cfg(feature = "cufft")]
@@ -318,9 +258,7 @@ toolkit_api!(
     cufft_api,
     is_cufft_available,
     cufft_load_error,
-    "cufft",
-    12,
-    "cufft64_12.dll"
+    Cufft
 );
 
 #[cfg(feature = "cusparse")]
@@ -330,9 +268,7 @@ toolkit_api!(
     cusparse_api,
     is_cusparse_available,
     cusparse_load_error,
-    "cusparse",
-    12,
-    "cusparse64_12.dll"
+    Cusparse
 );
 
 #[cfg(feature = "cusolver")]
@@ -342,9 +278,7 @@ toolkit_api!(
     cusolver_api,
     is_cusolver_available,
     cusolver_load_error,
-    "cusolver",
-    12,
-    "cusolver64_12.dll"
+    Cusolver
 );
 
 #[cfg(feature = "cusolvermg")]
@@ -354,9 +288,7 @@ toolkit_api!(
     cusolvermg_api,
     is_cusolvermg_available,
     cusolvermg_load_error,
-    "cusolverMg",
-    12,
-    "cusolverMg64_12.dll"
+    CusolverMg
 );
 
 #[cfg(feature = "cutensor")]
@@ -366,9 +298,7 @@ toolkit_api!(
     cutensor_api,
     is_cutensor_available,
     cutensor_load_error,
-    "cutensor",
-    2,
-    "cutensor64_2.dll",
+    Cutensor,
     // A data symbol points to the exported handle, not the descriptor itself.
     // The cached library keeps the descriptor alive for the process lifetime.
     pub(crate) unsafe fn cutensor_descriptor(name: &[u8]) -> cutensorComputeDescriptor_t {
@@ -394,9 +324,7 @@ toolkit_api!(
     cupti_api,
     is_cupti_available,
     cupti_load_error,
-    "cupti",
-    13,
-    "cupti64_13.dll"
+    Cupti
 );
 
 #[cfg(feature = "cufile")]
@@ -406,7 +334,5 @@ toolkit_api!(
     cufile_api,
     is_cufile_available,
     cufile_load_error,
-    "cufile",
-    0,
-    "cufile.dll"
+    Cufile
 );

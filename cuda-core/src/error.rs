@@ -230,6 +230,7 @@ mod tests {
         let expected_detail = match load_error {
             cuda_bindings::DynLoadError::LoadFailed { .. } => "failed to load any of",
             cuda_bindings::DynLoadError::RuntimeTooOld { .. } => "CUDA driver too old",
+            other => panic!("driver loading must bypass wheel policy: {other}"),
         };
 
         for code in [NOT_INITIALIZED, SHARED_OBJECT_INIT_FAILED] {

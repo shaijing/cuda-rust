@@ -47,8 +47,8 @@ mod generated_curand {
     include!(concat!(env!("OUT_DIR"), "/curand_api.rs"));
 }
 
-// Dynamic loading of CUDA driver and cuRAND function symbols.
 mod dyn_load;
+pub mod loader;
 pub use dyn_load::*;
 
 #[cfg(feature = "nvtx")]

@@ -101,6 +101,42 @@ checks report whether the library loaded. Individual symbols can still be
 missing. Use the corresponding load error accessor (for example,
 `nvrtc_load_error()`) to diagnose library loading failures.
 
+The `loader::LibraryId` registry lists platform candidates and versioned Linux
+SONAMEs, including optional APIs. On Linux, `LibraryId::Nvrtc.is_loaded()`
+queries the current loader namespace with `RTLD_NOLOAD`. This snapshot neither
+opens a new library nor fixes the policy.
+
+| Policy | Search order for user-space libraries |
+| --- | --- |
+| `System` (default) | Platform loader, versioned SONAME before unversioned fallback on Linux |
+| `PreferWheel` (Linux) | Reuse the loaded SONAME, then try configured directories in order, then fall back to `System` if absent |
+| `WheelOnly` (Linux) | Require a versioned file in a configured directory. Reject a resident SONAME if its handle differs from the selected file |
+
+For a Python extension, pass the absolute path to the trusted environment's
+`site-packages/nvidia` directory before the first user-space API call or
+availability check. Successes and failures are cached. The configuration
+is fixed once per linked copy of the crate. Driver calls always use the
+system loader and leave configuration open.
+
+```rust
+use cuda_bindings::loader::{ConfigError, CudaLibraryPolicy, LoaderConfig};
+
+fn configure_cuda() -> Result<(), ConfigError> {
+    let config = LoaderConfig::new()
+        .policy(CudaLibraryPolicy::PreferWheel)
+        .nvidia_root("/opt/venv/lib/python3.13/site-packages/nvidia");
+    // SAFETY: the deployment controls the directory and its CUDA library ABIs.
+    unsafe { config.install() }
+}
+```
+
+`nvidia_root` appends `cu13/lib`, `cudnn/lib` and `nccl/lib`. Use
+`library_dir` for additional absolute library directories. A selected file
+that fails to load returns an error even under `PreferWheel`. The loader
+does not discover Python environments or change the process search path.
+These policies cover direct opens only. The platform resolves transitive
+dependencies, and other extensions can still load libraries independently.
+
 | API | Library unavailable | Symbol unavailable |
 | --- | --- | --- |
 | Driver Profiler | `CUDA_ERROR_NOT_INITIALIZED` | `CUDA_ERROR_NOT_FOUND` |
