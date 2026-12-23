@@ -5,8 +5,8 @@
 //!
 //! Types, enums, and constants are generated at build time from CUDA headers
 //! via `bindgen`. The driver and cuRAND are always enabled. Features
-//! `profiler`, `nvrtc`, `cublas`, `cublaslt`, `runtime`, `cudnn`, `nccl`, and `cufft`
-//! add optional APIs.
+//! `profiler`, `nvrtc`, `cublas`, `cublaslt`, `runtime`, `cudnn`, `nccl`, `cufft`,
+//! `cusparse`, `cusolver`, `cusolvermg`, and `cutensor` add optional APIs.
 //! Libraries are loaded independently on first use via `libloading`.
 //! Only the corresponding headers are needed at build time.
 

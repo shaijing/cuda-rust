@@ -130,3 +130,74 @@ fn cufft_version() {
         assert_eq!(status, cufftResult_t_CUFFT_SETUP_FAILED);
     }
 }
+
+#[cfg(feature = "cusparse")]
+#[test]
+fn cusparse_property_and_descriptor() {
+    use cuda_bindings::*;
+    let mut major = 0;
+    let status = unsafe { cusparseGetProperty(libraryPropertyType_t_MAJOR_VERSION, &mut major) };
+    assert_eq!(is_cusparse_available(), cusparse_load_error().is_none());
+    if is_cusparse_available() {
+        assert_eq!(status, cusparseStatus_t_CUSPARSE_STATUS_SUCCESS);
+        assert!(major > 0);
+        let mut desc = std::ptr::null_mut();
+        unsafe {
+            assert_eq!(cusparseCreateMatDescr(&mut desc), 0);
+            assert_eq!(
+                cusparseGetMatType(desc),
+                cusparseMatrixType_t_CUSPARSE_MATRIX_TYPE_GENERAL
+            );
+            assert_eq!(cusparseDestroyMatDescr(desc), 0);
+        }
+    } else {
+        assert_eq!(status, cusparseStatus_t_CUSPARSE_STATUS_NOT_INITIALIZED);
+        // The cached load failure prevents dispatch to the native getter.
+        assert_eq!(unsafe { cusparseGetMatType(std::ptr::null_mut()) }, !0);
+        assert!(unsafe { cusparseGetErrorString(status) }.is_null());
+    }
+}
+
+#[cfg(feature = "cusolver")]
+#[test]
+fn cusolver_version() {
+    use cuda_bindings::*;
+    let mut version = 0;
+    let status = unsafe { cusolverGetVersion(&mut version) };
+    assert_eq!(is_cusolver_available(), cusolver_load_error().is_none());
+    if is_cusolver_available() {
+        assert_eq!(status, cusolverStatus_t_CUSOLVER_STATUS_SUCCESS);
+        assert!(version > 0);
+    } else {
+        assert_eq!(status, cusolverStatus_t_CUSOLVER_STATUS_NOT_INITIALIZED);
+    }
+}
+
+#[cfg(feature = "cusolvermg")]
+#[test]
+fn cusolvermg_handle_api() {
+    use cuda_bindings::*;
+    let _: unsafe extern "C" fn(*mut cusolverMgHandle_t) -> cusolverStatus_t = cusolverMgCreate;
+    let _: unsafe extern "C" fn(cusolverMgHandle_t) -> cusolverStatus_t = cusolverMgDestroy;
+    assert_eq!(is_cusolvermg_available(), cusolvermg_load_error().is_none());
+    if !is_cusolvermg_available() {
+        let mut handle = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { cusolverMgCreate(&mut handle) },
+            cusolverStatus_t_CUSOLVER_STATUS_NOT_INITIALIZED
+        );
+    }
+}
+
+#[cfg(feature = "cutensor")]
+#[test]
+fn cutensor_version_and_compute_descriptor() {
+    use cuda_bindings::*;
+    assert_eq!(is_cutensor_available(), cutensor_load_error().is_none());
+    assert_eq!(CUTENSOR_R_32F, cudaDataType_t_CUDA_R_32F);
+    assert_eq!(unsafe { cutensorGetVersion() } > 0, is_cutensor_available());
+    assert_eq!(
+        !CUTENSOR_COMPUTE_DESC_32F().is_null(),
+        is_cutensor_available()
+    );
+}

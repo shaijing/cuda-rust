@@ -165,6 +165,54 @@ const API_SPECS: &[ApiSpec] = &[
         missing_symbol_expr: "cufftResult_t_CUFFT_NOT_SUPPORTED",
         function_pattern: "^cufft.*",
     },
+    #[cfg(feature = "cusparse")]
+    ApiSpec {
+        virtual_header: "cusparse_wrapper.h",
+        header_contents: "#include <cuda.h>\n#include <cusparse.h>\n",
+        generated_api: "cusparse_api.rs",
+        generated_shims: "cusparse_shims.rs",
+        api_type: "CusparseApi",
+        loader_fn: "cusparse_api",
+        not_loaded_expr: "cusparseStatus_t_CUSPARSE_STATUS_NOT_INITIALIZED",
+        missing_symbol_expr: "cusparseStatus_t_CUSPARSE_STATUS_NOT_SUPPORTED",
+        function_pattern: "^cusparse.*",
+    },
+    #[cfg(feature = "cusolver")]
+    ApiSpec {
+        virtual_header: "cusolver_wrapper.h",
+        header_contents: "#include <cuda.h>\n#include <cusolverDn.h>\n#include <cusolverSp.h>\n#include <cusolverRf.h>\n",
+        generated_api: "cusolver_api.rs",
+        generated_shims: "cusolver_shims.rs",
+        api_type: "CusolverApi",
+        loader_fn: "cusolver_api",
+        not_loaded_expr: "cusolverStatus_t_CUSOLVER_STATUS_NOT_INITIALIZED",
+        missing_symbol_expr: "cusolverStatus_t_CUSOLVER_STATUS_NOT_SUPPORTED",
+        function_pattern: "^cusolver.*",
+    },
+    #[cfg(feature = "cusolvermg")]
+    ApiSpec {
+        virtual_header: "cusolvermg_wrapper.h",
+        header_contents: "#include <cuda.h>\n#include <cusolverMg.h>\n",
+        generated_api: "cusolvermg_api.rs",
+        generated_shims: "cusolvermg_shims.rs",
+        api_type: "CusolverMgApi",
+        loader_fn: "cusolvermg_api",
+        not_loaded_expr: "cusolverStatus_t_CUSOLVER_STATUS_NOT_INITIALIZED",
+        missing_symbol_expr: "cusolverStatus_t_CUSOLVER_STATUS_NOT_SUPPORTED",
+        function_pattern: "^cusolverMg.*",
+    },
+    #[cfg(feature = "cutensor")]
+    ApiSpec {
+        virtual_header: "cutensor_wrapper.h",
+        header_contents: "#include <cuda.h>\n#include <cutensor.h>\n",
+        generated_api: "cutensor_api.rs",
+        generated_shims: "cutensor_shims.rs",
+        api_type: "CutensorApi",
+        loader_fn: "cutensor_api",
+        not_loaded_expr: "cutensorStatus_t_CUTENSOR_STATUS_NOT_INITIALIZED",
+        missing_symbol_expr: "cutensorStatus_t_CUTENSOR_STATUS_NOT_SUPPORTED",
+        function_pattern: "^cutensor.*",
+    },
 ];
 
 fn main() {
@@ -465,8 +513,56 @@ fn generate_type_bindings(toolkit: &ResolvedToolkit, out_dir: &Path) -> Result<(
         })
         .collect::<Vec<_>>()
         .join("\n");
+    #[cfg(feature = "cutensor")]
+    let source = bind_cutensor_data(source)?;
     fs::write(out_dir.join("types.rs"), source)?;
     Ok(())
+}
+
+// Bindgen emits both header-defined data type aliases and exported descriptor
+// pointers as extern statics. Neither can be linked directly in a dynamic build.
+#[cfg(feature = "cutensor")]
+fn bind_cutensor_data(mut source: String) -> syn::Result<String> {
+    use syn::spanned::Spanned;
+
+    // Replace only affected extern blocks, working backwards to keep byte
+    // offsets valid and preserve bindgen's formatting of unrelated headers.
+    for item in syn::parse_file(&source)?.items.into_iter().rev() {
+        let Item::ForeignMod(mut block) = item else {
+            continue;
+        };
+        let range = block.span().byte_range();
+        let mut bindings = TokenStream::new();
+        block.items.retain(|item| {
+            let syn::ForeignItem::Static(var) = item else { return true };
+            let ident = &var.ident;
+            let name = ident.to_string();
+            let attrs = &var.attrs;
+            let ty = &var.ty;
+            if name.starts_with("CUTENSOR_COMPUTE_DESC_") {
+                bindings.extend(quote! {
+                    #(#attrs)*
+                    /// Returns null if the library or this descriptor is unavailable.
+                    pub fn #ident() -> #ty {
+                        unsafe { dyn_load::cutensor_descriptor(concat!(stringify!(#ident), "\0").as_bytes()) }
+                    }
+                });
+            } else if name.starts_with("CUTENSOR_R_") || name.starts_with("CUTENSOR_C_") {
+                let cuda = format_ident!("cudaDataType_t_CUDA_{}", &name["CUTENSOR_".len()..]);
+                bindings.extend(quote! { #(#attrs)* pub const #ident: #ty = #cuda; });
+            } else {
+                return true;
+            }
+            false
+        });
+        if !bindings.is_empty() {
+            if !block.items.is_empty() {
+                bindings.extend(quote!(#block));
+            }
+            source.replace_range(range, &prettyplease::unparse(&syn::parse2(bindings)?));
+        }
+    }
+    Ok(source)
 }
 
 // Detect whether bindgen wrapped `CUmemLocation_st::id` in an anonymous union (e.g. CUDA 13.2+)
@@ -506,6 +602,13 @@ fn generate_dynamic_api(
         .dynamic_library_name(spec.api_type)
         .dynamic_link_require_all(false)
         .allowlist_function(spec.function_pattern)
+        // CUDA 13 headers declare these entry points but the shared libraries
+        // do not export them. Keep the same exclusions as cudarc.
+        .blocklist_function("cusolverDnLogger.*")
+        .blocklist_function("cusparseXgebsr2csr")
+        .blocklist_function(
+            "cusparse[CDSZ](bsric02|bsrilu02|bsrsm2|bsrsv2|csr2gebsr|csric02|csrilu02|gebsr2gebsc|gebsr2gebsr)_bufferSizeExt",
+        )
         .with_codegen_config(CodegenConfig::FUNCTIONS)
         .generate()?;
 
@@ -598,6 +701,12 @@ fn generate_field_shims(
                 // CUDA library version queries return size_t, not an API status.
                 Type::Path(path) if path.path.is_ident("usize") => Some(quote!(0)),
                 _ => match field_name.to_string().as_str() {
+                    // These getters return enum values directly. Zero and the
+                    // cuSPARSE error codes can both be valid descriptor values.
+                    "cusparseGetMatDiagType"
+                    | "cusparseGetMatFillMode"
+                    | "cusparseGetMatIndexBase"
+                    | "cusparseGetMatType" => Some(quote!(!0)),
                     "cublasLtDisableCpuInstructionsSetMask" => Some(quote!(0)),
                     "cudaCreateChannelDesc" => Some(quote!(cudaChannelFormatDesc {
                         x: 0,

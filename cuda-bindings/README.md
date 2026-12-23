@@ -36,6 +36,10 @@ functions with Cargo features. All functions are exported directly from
 | `cudnn` | `cudnn.h`, `cudnn_backend.h` | cuDNN 9 | `is_cudnn_available()` |
 | `nccl` | `nccl.h` | NCCL 2 | `is_nccl_available()` |
 | `cufft` | `cufft.h` | cuFFT 12 | `is_cufft_available()` |
+| `cusparse` | `cusparse.h` | cuSPARSE 12 | `is_cusparse_available()` |
+| `cusolver` | `cusolverDn.h`, `cusolverSp.h`, `cusolverRf.h` | cuSOLVER 12 | `is_cusolver_available()` |
+| `cusolvermg` | `cusolverMg.h` | cuSOLVERMg 12 | `is_cusolvermg_available()` |
+| `cutensor` | `cutensor.h` | cuTENSOR 2 | `is_cutensor_available()` |
 
 For example, to compile and test the optional APIs without a GPU, run
 `cargo test -p cuda-bindings --all-features --test toolkit_apis` from the
@@ -54,6 +58,21 @@ export LD_LIBRARY_PATH="$nvidia_dir/cudnn/lib:$nvidia_dir/nccl/lib${LD_LIBRARY_P
 cargo test -p cuda-bindings --features cudnn,nccl,cufft --test toolkit_apis
 ```
 
+cuTENSOR is also a separate installation. For the `cutensor-cu13` Python
+package, point bindgen and the loader at the package's own directories.
+
+```bash
+cutensor_dir=$(python3 -c 'import sysconfig; print(sysconfig.get_path("purelib") + "/cutensor")')
+export BINDGEN_EXTRA_CLANG_ARGS="-I$cutensor_dir/include ${BINDGEN_EXTRA_CLANG_ARGS:-}"
+export LD_LIBRARY_PATH="$cutensor_dir/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+cargo test -p cuda-bindings --features cusparse,cusolver,cusolvermg,cutensor --test toolkit_apis
+```
+
+The cuTENSOR data types such as `CUTENSOR_R_32F` are Rust constants.
+Compute descriptors are exported by the shared library. Use the accessor
+`CUTENSOR_COMPUTE_DESC_32F()`, for example, and check for a null pointer
+before passing the descriptor to an operation.
+
 Each library loads on first use and caches the result. The availability
 checks report whether the library loaded. Individual symbols can still be
 missing. Use the corresponding load error accessor (for example,
@@ -68,6 +87,14 @@ missing. Use the corresponding load error accessor (for example,
 | cuDNN | `CUDNN_STATUS_NOT_INITIALIZED` | `CUDNN_STATUS_NOT_SUPPORTED` |
 | NCCL | `ncclSystemError` | `ncclInternalError` |
 | cuFFT | `CUFFT_SETUP_FAILED` | `CUFFT_NOT_SUPPORTED` |
+| cuSPARSE | `CUSPARSE_STATUS_NOT_INITIALIZED` | `CUSPARSE_STATUS_NOT_SUPPORTED` |
+| cuSOLVER and cuSOLVERMg | `CUSOLVER_STATUS_NOT_INITIALIZED` | `CUSOLVER_STATUS_NOT_SUPPORTED` |
+| cuTENSOR | `CUTENSOR_STATUS_NOT_INITIALIZED` | `CUTENSOR_STATUS_NOT_SUPPORTED` |
+
+The cuSPARSE descriptor getters `cusparseGetMatType`, `cusparseGetMatDiagType`,
+`cusparseGetMatFillMode` and `cusparseGetMatIndexBase` return an enum directly.
+On either loading failure they return `!0` (all bits set), outside the valid
+enum values.
 
 For calls without a status result, either failure returns a null string
 pointer, zero for a version or mask, or an empty channel descriptor with

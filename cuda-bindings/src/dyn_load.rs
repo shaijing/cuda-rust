@@ -188,7 +188,7 @@ include!(concat!(env!("OUT_DIR"), "/curand_shims.rs"));
 #[allow(unused_macros)]
 macro_rules! toolkit_api {
     ($module:ident, $api:ident, $loader:ident, $available:ident, $error:ident,
-     $lib:literal, $major:literal, $dll:literal) => {
+     $lib:literal, $major:literal, $dll:literal $(, $extra:item)?) => {
         #[allow(dead_code)]
         mod $module {
             use super::*;
@@ -198,6 +198,7 @@ macro_rules! toolkit_api {
                 stringify!($module),
                 "_api.rs"
             ));
+            $($extra)?
         }
 
         impl GeneratedApi for $module::$api {
@@ -321,3 +322,67 @@ toolkit_api!(
     12,
     "cufft64_12.dll"
 );
+
+#[cfg(feature = "cusparse")]
+toolkit_api!(
+    cusparse,
+    CusparseApi,
+    cusparse_api,
+    is_cusparse_available,
+    cusparse_load_error,
+    "cusparse",
+    12,
+    "cusparse64_12.dll"
+);
+
+#[cfg(feature = "cusolver")]
+toolkit_api!(
+    cusolver,
+    CusolverApi,
+    cusolver_api,
+    is_cusolver_available,
+    cusolver_load_error,
+    "cusolver",
+    12,
+    "cusolver64_12.dll"
+);
+
+#[cfg(feature = "cusolvermg")]
+toolkit_api!(
+    cusolvermg,
+    CusolverMgApi,
+    cusolvermg_api,
+    is_cusolvermg_available,
+    cusolvermg_load_error,
+    "cusolverMg",
+    12,
+    "cusolverMg64_12.dll"
+);
+
+#[cfg(feature = "cutensor")]
+toolkit_api!(
+    cutensor,
+    CutensorApi,
+    cutensor_api,
+    is_cutensor_available,
+    cutensor_load_error,
+    "cutensor",
+    2,
+    "cutensor64_2.dll",
+    // A data symbol points to the exported handle, not the descriptor itself.
+    // The cached library keeps the descriptor alive for the process lifetime.
+    pub(crate) unsafe fn cutensor_descriptor(name: &[u8]) -> cutensorComputeDescriptor_t {
+        let Ok(api) = cutensor_api() else {
+            return std::ptr::null_mut();
+        };
+        unsafe {
+            api.__library
+                .get::<*const cutensorComputeDescriptor_t>(name)
+                .map(|symbol| **symbol)
+                .unwrap_or(std::ptr::null_mut())
+        }
+    }
+);
+
+#[cfg(feature = "cutensor")]
+pub(crate) use cutensor::cutensor_descriptor;

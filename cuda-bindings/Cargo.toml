@@ -21,6 +21,10 @@ runtime = []
 cudnn = []
 nccl = []
 cufft = []
+cusparse = []
+cusolver = []
+cusolvermg = []
+cutensor = []
 
 [dependencies]
 libloading = "0.8"
