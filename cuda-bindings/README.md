@@ -130,12 +130,42 @@ fn configure_cuda() -> Result<(), ConfigError> {
 }
 ```
 
-`nvidia_root` appends `cu13/lib`, `cudnn/lib` and `nccl/lib`. Use
-`library_dir` for additional absolute library directories. A selected file
-that fails to load returns an error even under `PreferWheel`. The loader
-does not discover Python environments or change the process search path.
-These policies cover direct opens only. The platform resolves transitive
-dependencies, and other extensions can still load libraries independently.
+`nvidia_root` registers the shared CUDA 13 directory (`cu13/lib`) and
+component directories such as `cudnn/lib`, `nccl/lib`, `cublas/lib` and
+`cuda_nvrtc/lib`. Use `nvidia_roots([first, second])` for multiple roots.
+Add standalone directories such as `site-packages/cutensor/lib` with
+`library_dir`. Inspect the resulting search order with `library_dirs()`.
+The first occurrence of each path wins. Registration does not resolve
+symlinks, scan Python environments, load libraries or change `LD_LIBRARY_PATH`.
+The caller supplies trusted absolute paths in the desired order.
+
+#### Managed dependencies on Linux
+
+When a wheel policy selects a configured or resident library, the loader
+acquires the following dependencies on first use. It keeps their handles
+alive alongside the requested API, even when their own binding features
+are disabled. Each dependency follows the same policy and root order.
+
+| Requested API | Preload order |
+| --- | --- |
+| cuBLAS, cuTENSOR | cuBLASLt |
+| cuDNN | cuBLASLt → cuBLAS |
+| cuFFT, cuSPARSE | nvJitLink |
+| cuSOLVER | nvJitLink → cuBLASLt → cuBLAS → cuSPARSE |
+| cuSOLVERMg | nvJitLink → cuBLASLt → cuBLAS |
+| NVRTC | Open NVRTC, query `nvrtcVersion`, then acquire `libnvrtc-builtins.so.<major>.<minor>` before compilation |
+
+`WheelOnly` rejects missing or conflicting managed dependencies. It also
+requires a successful NVRTC version query. `PreferWheel` leaves absent
+dependencies to the normal platform or toolkit search. When the requested
+library itself falls back to the system, the system resolves its dependencies.
+Both policies report errors for selected files that fail to load.
+
+Other dependencies, including plugins opened internally by CUDA libraries,
+remain under platform or toolkit control. Other extensions can still open
+libraries independently.
+
+#### API error mapping
 
 | API | Library unavailable | Symbol unavailable |
 | --- | --- | --- |

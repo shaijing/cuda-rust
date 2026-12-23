@@ -22,11 +22,12 @@ pub enum DynLoadError {
         names: &'static [&'static str],
         source: libloading::Error,
     },
+    NvrtcVersionUnavailable,
     WheelMissing {
-        soname: &'static str,
+        soname: String,
     },
     WheelConflict {
-        soname: &'static str,
+        soname: String,
     },
     WheelLoadFailed {
         path: std::path::PathBuf,
@@ -43,6 +44,9 @@ impl std::fmt::Display for DynLoadError {
         match self {
             DynLoadError::LoadFailed { names, source } => {
                 write!(f, "failed to load any of {names:?}: {source}")
+            }
+            Self::NvrtcVersionUnavailable => {
+                f.write_str("cannot determine NVRTC version for wheel builtins")
             }
             Self::WheelMissing { soname } => {
                 write!(f, "{soname} not found in the configured wheel directories")
@@ -74,36 +78,49 @@ impl std::error::Error for DynLoadError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::LoadFailed { source, .. } | Self::WheelLoadFailed { source, .. } => Some(source),
-            Self::RuntimeTooOld { .. } | Self::WheelMissing { .. } | Self::WheelConflict { .. } => {
-                None
-            }
+            Self::NvrtcVersionUnavailable
+            | Self::RuntimeTooOld { .. }
+            | Self::WheelMissing { .. }
+            | Self::WheelConflict { .. } => None,
         }
     }
+}
+
+// Keep runtime-loaded dependencies alive alongside the bindgen handle.
+// Failed loads drop all references acquired for the attempted API.
+struct LoadedApi<T> {
+    api: T,
+    _dependencies: Vec<libloading::Library>,
 }
 
 fn load_api<T>(
     id: LibraryId,
     bind: unsafe fn(libloading::Library) -> Result<T, libloading::Error>,
-) -> Result<T, DynLoadError> {
-    let library = id.open()?;
+) -> Result<LoadedApi<T>, DynLoadError> {
+    let (library, dependencies) = id.open()?;
     // SAFETY: each call pairs the registry entry with the ABI generated from
     // that library's headers. Bindgen retains the selected handle in the API.
-    unsafe { bind(library) }.map_err(|source| DynLoadError::LoadFailed {
+    let api = unsafe { bind(library) }.map_err(|source| DynLoadError::LoadFailed {
         names: id.candidates(),
         source,
+    })?;
+    Ok(LoadedApi {
+        api,
+        _dependencies: dependencies,
     })
 }
 
-static CUDA_DRIVER: OnceLock<Result<GeneratedCudaDriverApi, DynLoadError>> = OnceLock::new();
-static CURAND: OnceLock<Result<GeneratedCurandApi, DynLoadError>> = OnceLock::new();
+static CUDA_DRIVER: OnceLock<Result<LoadedApi<GeneratedCudaDriverApi>, DynLoadError>> =
+    OnceLock::new();
+static CURAND: OnceLock<Result<LoadedApi<GeneratedCurandApi>, DynLoadError>> = OnceLock::new();
 
-fn load_and_verify_cuda_driver() -> Result<GeneratedCudaDriverApi, DynLoadError> {
-    let api = load_api(LibraryId::Driver, GeneratedCudaDriverApi::from_library)?;
+fn load_and_verify_cuda_driver() -> Result<LoadedApi<GeneratedCudaDriverApi>, DynLoadError> {
+    let loaded = load_api(LibraryId::Driver, GeneratedCudaDriverApi::from_library)?;
 
     // Since CUDA 11, minor-version compatibility allows newer toolkits on
     // older same-major drivers, so only reject on a major-version mismatch.
     // https://docs.nvidia.com/deploy/cuda-compatibility/minor-version-compatibility.html
-    if let Ok(get_version) = &api.cuDriverGetVersion {
+    if let Ok(get_version) = &loaded.api.cuDriverGetVersion {
         let mut runtime_version: std::ffi::c_int = 0;
         if unsafe { get_version(&mut runtime_version) } == 0 {
             let compile_major = crate::CUDA_VERSION / 1000;
@@ -117,19 +134,21 @@ fn load_and_verify_cuda_driver() -> Result<GeneratedCudaDriverApi, DynLoadError>
         }
     }
 
-    Ok(api)
+    Ok(loaded)
 }
 
 fn cuda_driver() -> Result<&'static GeneratedCudaDriverApi, &'static DynLoadError> {
     CUDA_DRIVER
         .get_or_init(load_and_verify_cuda_driver)
         .as_ref()
+        .map(|loaded| &loaded.api)
 }
 
 fn curand_api() -> Result<&'static GeneratedCurandApi, &'static DynLoadError> {
     CURAND
         .get_or_init(|| load_api(LibraryId::Curand, GeneratedCurandApi::from_library))
         .as_ref()
+        .map(|loaded| &loaded.api)
 }
 
 pub fn is_cuda_driver_available() -> bool {
@@ -170,8 +189,10 @@ macro_rules! toolkit_api {
         }
 
         fn $loader() -> Result<&'static $module::$api, &'static DynLoadError> {
-            static SLOT: OnceLock<Result<$module::$api, DynLoadError>> = OnceLock::new();
-            SLOT.get_or_init(|| load_api(LibraryId::$id, $module::$api::from_library)).as_ref()
+            static SLOT: OnceLock<Result<LoadedApi<$module::$api>, DynLoadError>> = OnceLock::new();
+            SLOT.get_or_init(|| load_api(LibraryId::$id, $module::$api::from_library))
+                .as_ref()
+                .map(|loaded| &loaded.api)
         }
 
         pub fn $available() -> bool {

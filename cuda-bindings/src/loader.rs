@@ -54,6 +54,7 @@ macro_rules! registry {
 }
 
 registry! {
+    NvJitLink => ("nvJitLink", 13, "nvJitLink_130_0.dll"),
     Curand => ("curand", 10, "curand64_10.dll"),
     Runtime => ("cudart", 13, "cudart64_13.dll"),
     Nvrtc => ("nvrtc", 13, "nvrtc64_130_0.dll"),
@@ -93,8 +94,8 @@ pub enum CudaLibraryPolicy {
     System,
     /// Reuse a matching loaded SONAME, then try wheel directories, then the system.
     PreferWheel,
-    /// Require the direct library to come from a configured directory.
-    /// Transitive dependencies are still resolved by the platform loader.
+    /// Require the requested library and its managed dependencies to come
+    /// from configured directories. The platform resolves other dependencies.
     WheelOnly,
 }
 
@@ -145,16 +146,46 @@ impl LoaderConfig {
 
     /// Append an absolute directory containing versioned shared libraries.
     pub fn library_dir(mut self, dir: impl Into<PathBuf>) -> Self {
-        self.directories.push(dir.into());
+        let dir = dir.into();
+        if !self.directories.contains(&dir) {
+            self.directories.push(dir);
+        }
         self
     }
 
-    /// Append the CUDA 13, cuDNN and NCCL directories under `site-packages/nvidia`.
-    pub fn nvidia_root(self, root: impl Into<PathBuf>) -> Self {
+    /// Register a trusted `site-packages/nvidia` directory. CUDA 13 wheels
+    /// share cu13/lib. Split packages may live in component directories.
+    pub fn nvidia_root(mut self, root: impl Into<PathBuf>) -> Self {
         let root = root.into();
-        self.library_dir(root.join("cu13/lib"))
-            .library_dir(root.join("cudnn/lib"))
-            .library_dir(root.join("nccl/lib"))
+        for component in [
+            "cu13",
+            "cudnn",
+            "nccl",
+            "cublas",
+            "cuda_runtime",
+            "cuda_nvrtc",
+            "cuda_cupti",
+            "cufft",
+            "curand",
+            "cusolver",
+            "cusparse",
+            "cufile",
+            "nvjitlink",
+            "cutensor",
+        ] {
+            self = self.library_dir(root.join(component).join("lib"));
+        }
+        self
+    }
+
+    /// Append roots in search order. Earlier registrations take precedence.
+    pub fn nvidia_roots(self, roots: impl IntoIterator<Item = impl Into<PathBuf>>) -> Self {
+        roots.into_iter().fold(self, Self::nvidia_root)
+    }
+
+    /// Configured search paths in order, with duplicate paths removed.
+    pub fn library_dirs(&self) -> &[PathBuf] {
+        &self.directories
     }
 
     /// Install once, before any user-space API or availability check.
@@ -191,7 +222,7 @@ impl LibraryId {
         linux::resident(self.soname()).is_some()
     }
 
-    pub(crate) fn open(self) -> Result<Library, DynLoadError> {
+    pub(crate) fn open(self) -> Result<(Library, Vec<Library>), DynLoadError> {
         if self != Self::Driver {
             let config = CONFIG.get_or_init(LoaderConfig::default);
             #[cfg(target_os = "linux")]
@@ -201,7 +232,7 @@ impl LibraryId {
             #[cfg(not(target_os = "linux"))]
             let _ = config;
         }
-        self.system()
+        self.system().map(|lib| (lib, Vec::new()))
     }
 
     fn system(self) -> Result<Library, DynLoadError> {
@@ -253,12 +284,43 @@ mod linux {
         same.then_some(a)
     }
 
-    pub(super) fn open(id: LibraryId, config: &LoaderConfig) -> Result<Library, DynLoadError> {
-        let name = id.soname();
+    // Transitive prerequisites in load order. Include libraries opened
+    // lazily by the toolkit, even if they have no Rust bindings enabled.
+    fn prerequisites(id: LibraryId) -> &'static [LibraryId] {
+        use LibraryId::*;
+        match id {
+            Cublas | Cutensor => &[CublasLt],
+            Cudnn => &[CublasLt, Cublas],
+            Cufft | Cusparse => &[NvJitLink],
+            Cusolver => &[NvJitLink, CublasLt, Cublas, Cusparse],
+            CusolverMg => &[NvJitLink, CublasLt, Cublas],
+            _ => &[],
+        }
+    }
+
+    enum Source {
+        Resident(UnixLibrary),
+        File(PathBuf),
+    }
+
+    impl Source {
+        fn load(self) -> Result<Library, DynLoadError> {
+            match self {
+                Self::Resident(handle) => Ok(handle.into()),
+                // SAFETY: install requires trusted, ABI-compatible directories.
+                Self::File(path) => unsafe { Library::new(&path) }
+                    .map_err(|source| DynLoadError::WheelLoadFailed { path, source }),
+            }
+        }
+    }
+
+    // Resolve the parent before touching dependencies. In PreferWheel, None
+    // leaves resolution to the system loader, including its normal RPATH rules.
+    fn select(name: &str, config: &LoaderConfig) -> Result<Option<Source>, DynLoadError> {
         let loaded = resident(name);
         if config.policy == CudaLibraryPolicy::PreferWheel {
             if let Some(handle) = loaded {
-                return Ok(handle.into());
+                return Ok(Some(Source::Resident(handle)));
             }
         }
         // Skip only absent entries. A broken symlink or an inaccessible
@@ -271,17 +333,57 @@ mod linux {
             return selected
                 .and_then(resident)
                 .and_then(|other| matching_handle(handle, other))
-                .map(Library::from)
-                .ok_or(DynLoadError::WheelConflict { soname: name });
+                .map(|handle| Some(Source::Resident(handle)))
+                .ok_or_else(|| DynLoadError::WheelConflict {
+                    soname: name.into(),
+                });
         }
-        if let Some(path) = selected {
-            // SAFETY: install requires trusted, ABI-compatible directories.
-            return unsafe { Library::new(&path) }
-                .map_err(|source| DynLoadError::WheelLoadFailed { path, source });
+        match selected {
+            Some(path) => Ok(Some(Source::File(path))),
+            None if config.policy == CudaLibraryPolicy::PreferWheel => Ok(None),
+            None => Err(DynLoadError::WheelMissing {
+                soname: name.into(),
+            }),
         }
-        if config.policy == CudaLibraryPolicy::PreferWheel {
-            return id.system();
+    }
+
+    #[cfg(feature = "nvrtc")]
+    fn builtins_name(nvrtc: &Library) -> Option<String> {
+        type Version = unsafe extern "C" fn(*mut i32, *mut i32) -> crate::nvrtcResult;
+        let (mut major, mut minor) = (0, 0);
+        // SAFETY: the handle belongs to NVRTC and both outputs are writable.
+        let version = unsafe { nvrtc.get::<Version>(b"nvrtcVersion\0") }.ok()?;
+        let status = unsafe { version(&mut major, &mut minor) };
+        (status == 0 && major > 0 && minor >= 0)
+            .then(|| format!("libnvrtc-builtins.so.{major}.{minor}"))
+    }
+
+    pub(super) fn open(
+        id: LibraryId,
+        config: &LoaderConfig,
+    ) -> Result<(Library, Vec<Library>), DynLoadError> {
+        let Some(source) = select(id.soname(), config)? else {
+            return id.system().map(|lib| (lib, Vec::new()));
+        };
+        let mut deps = Vec::new();
+        for dep in prerequisites(id) {
+            if let Some(candidate) = select(dep.soname(), config)? {
+                deps.push(candidate.load()?);
+            }
         }
-        Err(DynLoadError::WheelMissing { soname: name })
+        let library = source.load()?;
+        // Builtins are opened at compile time and must match the runtime
+        // minor version, which may differ from the build toolkit.
+        #[cfg(feature = "nvrtc")]
+        if id == LibraryId::Nvrtc {
+            if let Some(name) = builtins_name(&library) {
+                if let Some(candidate) = select(&name, config)? {
+                    deps.push(candidate.load()?);
+                }
+            } else if config.policy == CudaLibraryPolicy::WheelOnly {
+                return Err(DynLoadError::NvrtcVersionUnavailable);
+            }
+        }
+        Ok((library, deps))
     }
 }
