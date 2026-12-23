@@ -129,6 +129,42 @@ const API_SPECS: &[ApiSpec] = &[
         missing_symbol_expr: "cudaError_cudaErrorSharedObjectSymbolNotFound",
         function_pattern: "^cuda.*",
     },
+    #[cfg(feature = "cudnn")]
+    ApiSpec {
+        virtual_header: "cudnn_wrapper.h",
+        header_contents: "#include <cuda.h>\n#include <cudnn.h>\n#include <cudnn_backend.h>\n",
+        generated_api: "cudnn_api.rs",
+        generated_shims: "cudnn_shims.rs",
+        api_type: "CudnnApi",
+        loader_fn: "cudnn_api",
+        not_loaded_expr: "cudnnStatus_t_CUDNN_STATUS_NOT_INITIALIZED",
+        missing_symbol_expr: "cudnnStatus_t_CUDNN_STATUS_NOT_SUPPORTED",
+        function_pattern: "^cudnn.*",
+    },
+    #[cfg(feature = "nccl")]
+    ApiSpec {
+        virtual_header: "nccl_wrapper.h",
+        header_contents: "#include <cuda.h>\n#include <nccl.h>\n",
+        generated_api: "nccl_api.rs",
+        generated_shims: "nccl_shims.rs",
+        api_type: "NcclApi",
+        loader_fn: "nccl_api",
+        not_loaded_expr: "ncclResult_t_ncclSystemError",
+        missing_symbol_expr: "ncclResult_t_ncclInternalError",
+        function_pattern: "^nccl.*",
+    },
+    #[cfg(feature = "cufft")]
+    ApiSpec {
+        virtual_header: "cufft_wrapper.h",
+        header_contents: "#include <cuda.h>\n#include <cufft.h>\n",
+        generated_api: "cufft_api.rs",
+        generated_shims: "cufft_shims.rs",
+        api_type: "CufftApi",
+        loader_fn: "cufft_api",
+        not_loaded_expr: "cufftResult_t_CUFFT_SETUP_FAILED",
+        missing_symbol_expr: "cufftResult_t_CUFFT_NOT_SUPPORTED",
+        function_pattern: "^cufft.*",
+    },
 ];
 
 fn main() {
@@ -559,11 +595,10 @@ fn generate_field_shims(
             ReturnType::Default => Some(quote!()),
             ReturnType::Type(_, ty) => match ty.as_ref() {
                 Type::Ptr(_) => Some(quote!(::core::ptr::null())),
+                // CUDA library version queries return size_t, not an API status.
+                Type::Path(path) if path.path.is_ident("usize") => Some(quote!(0)),
                 _ => match field_name.to_string().as_str() {
-                    "cublasGetCudartVersion"
-                    | "cublasLtGetCudartVersion"
-                    | "cublasLtGetVersion"
-                    | "cublasLtDisableCpuInstructionsSetMask" => Some(quote!(0)),
+                    "cublasLtDisableCpuInstructionsSetMask" => Some(quote!(0)),
                     "cudaCreateChannelDesc" => Some(quote!(cudaChannelFormatDesc {
                         x: 0,
                         y: 0,

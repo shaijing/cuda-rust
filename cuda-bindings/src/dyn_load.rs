@@ -188,7 +188,7 @@ include!(concat!(env!("OUT_DIR"), "/curand_shims.rs"));
 #[allow(unused_macros)]
 macro_rules! toolkit_api {
     ($module:ident, $api:ident, $loader:ident, $available:ident, $error:ident,
-     $lib:literal, $dll:literal) => {
+     $lib:literal, $major:literal, $dll:literal) => {
         #[allow(dead_code)]
         mod $module {
             use super::*;
@@ -213,7 +213,10 @@ macro_rules! toolkit_api {
             #[cfg(target_os = "macos")]
             const NAMES: &[&str] = &[concat!("lib", $lib, ".dylib")];
             #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-            const NAMES: &[&str] = &[concat!("lib", $lib, ".so.13"), concat!("lib", $lib, ".so")];
+            const NAMES: &[&str] = &[
+                concat!("lib", $lib, ".so.", $major),
+                concat!("lib", $lib, ".so"),
+            ];
             const _: () = assert!(!NAMES.is_empty());
             cached_api(&SLOT, NAMES)
         }
@@ -243,6 +246,7 @@ toolkit_api!(
     is_nvrtc_available,
     nvrtc_load_error,
     "nvrtc",
+    13,
     "nvrtc64_130_0.dll"
 );
 
@@ -254,6 +258,7 @@ toolkit_api!(
     is_cublas_available,
     cublas_load_error,
     "cublas",
+    13,
     "cublas64_13.dll"
 );
 
@@ -265,6 +270,7 @@ toolkit_api!(
     is_cublaslt_available,
     cublaslt_load_error,
     "cublasLt",
+    13,
     "cublasLt64_13.dll"
 );
 
@@ -276,5 +282,42 @@ toolkit_api!(
     is_runtime_available,
     runtime_load_error,
     "cudart",
+    13,
     "cudart64_13.dll"
+);
+
+#[cfg(feature = "cudnn")]
+toolkit_api!(
+    cudnn,
+    CudnnApi,
+    cudnn_api,
+    is_cudnn_available,
+    cudnn_load_error,
+    "cudnn",
+    9,
+    "cudnn64_9.dll"
+);
+
+#[cfg(feature = "nccl")]
+toolkit_api!(
+    nccl,
+    NcclApi,
+    nccl_api,
+    is_nccl_available,
+    nccl_load_error,
+    "nccl",
+    2,
+    "nccl.dll"
+);
+
+#[cfg(feature = "cufft")]
+toolkit_api!(
+    cufft,
+    CufftApi,
+    cufft_api,
+    is_cufft_available,
+    cufft_load_error,
+    "cufft",
+    12,
+    "cufft64_12.dll"
 );

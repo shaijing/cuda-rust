@@ -33,11 +33,26 @@ functions with Cargo features. All functions are exported directly from
 | `cublas` | `cublas_v2.h` | cuBLAS | `is_cublas_available()` |
 | `cublaslt` | `cublasLt.h` | cuBLASLt | `is_cublaslt_available()` |
 | `runtime` | `cuda_runtime_api.h`, `cuda_profiler_api.h` | CUDA Runtime | `is_runtime_available()` |
+| `cudnn` | `cudnn.h`, `cudnn_backend.h` | cuDNN 9 | `is_cudnn_available()` |
+| `nccl` | `nccl.h` | NCCL 2 | `is_nccl_available()` |
+| `cufft` | `cufft.h` | cuFFT 12 | `is_cufft_available()` |
 
 For example, to compile and test the optional APIs without a GPU, run
 `cargo test -p cuda-bindings --all-features --test toolkit_apis` from the
 host workspace. Each feature requires the corresponding development headers
 at build time. The set of functions follows the installed toolkit version.
+
+cuDNN and NCCL are distributed separately from the CUDA toolkit. When
+installed outside the standard search paths on Linux, set the include paths
+for bindgen and the library paths for the dynamic loader. For example, with
+both NVIDIA packages installed in the active Python environment, run
+
+```bash
+nvidia_dir=$(python3 -c 'import sysconfig; print(sysconfig.get_path("purelib") + "/nvidia")')
+export BINDGEN_EXTRA_CLANG_ARGS="-I$nvidia_dir/cudnn/include -I$nvidia_dir/nccl/include ${BINDGEN_EXTRA_CLANG_ARGS:-}"
+export LD_LIBRARY_PATH="$nvidia_dir/cudnn/lib:$nvidia_dir/nccl/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+cargo test -p cuda-bindings --features cudnn,nccl,cufft --test toolkit_apis
+```
 
 Each library loads on first use and caches the result. The availability
 checks report whether the library loaded. Individual symbols can still be
@@ -50,8 +65,13 @@ missing. Use the corresponding load error accessor (for example,
 | NVRTC | `NVRTC_ERROR_INTERNAL_ERROR` | `NVRTC_ERROR_INTERNAL_ERROR` |
 | cuBLAS and cuBLASLt | `CUBLAS_STATUS_NOT_INITIALIZED` | `CUBLAS_STATUS_NOT_SUPPORTED` |
 | Runtime | `cudaErrorSharedObjectInitFailed` | `cudaErrorSharedObjectSymbolNotFound` |
+| cuDNN | `CUDNN_STATUS_NOT_INITIALIZED` | `CUDNN_STATUS_NOT_SUPPORTED` |
+| NCCL | `ncclSystemError` | `ncclInternalError` |
+| cuFFT | `CUFFT_SETUP_FAILED` | `CUFFT_NOT_SUPPORTED` |
 
 For calls without a status result, either failure returns a null string
 pointer, zero for a version or mask, or an empty channel descriptor with
 kind `cudaChannelFormatKindNone`. Check pointers before dereferencing them.
-The void function `cublasXerbla` does nothing if unavailable.
+Void functions such as `cublasXerbla`, `cudnnGetLastErrorString`, and
+`ncclParamDumpAll` do nothing if unavailable. Initialize output buffers
+before calling them.

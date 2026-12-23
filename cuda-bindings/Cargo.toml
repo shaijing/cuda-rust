@@ -18,6 +18,9 @@ nvrtc = []
 cublas = []
 cublaslt = []
 runtime = []
+cudnn = []
+nccl = []
+cufft = []
 
 [dependencies]
 libloading = "0.8"

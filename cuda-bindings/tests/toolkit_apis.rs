@@ -73,3 +73,60 @@ fn runtime_version_and_channel_descriptor() {
         );
     }
 }
+
+#[cfg(feature = "cudnn")]
+#[test]
+fn cudnn_version_and_backend() {
+    use cuda_bindings::*;
+    let _: unsafe extern "C" fn(
+        cudnnBackendDescriptorType_t,
+        *mut cudnnBackendDescriptor_t,
+    ) -> cudnnStatus_t = cudnnBackendCreateDescriptor;
+    let mut major = 0;
+    let status = unsafe { cudnnGetProperty(libraryPropertyType_t_MAJOR_VERSION, &mut major) };
+    let version = unsafe { cudnnGetVersion() };
+    let message = unsafe { cudnnGetErrorString(status) };
+    assert_eq!(is_cudnn_available(), cudnn_load_error().is_none());
+    if is_cudnn_available() {
+        assert_eq!(status, cudnnStatus_t_CUDNN_STATUS_SUCCESS);
+        assert!(major > 0 && version > 0);
+        assert!(!message.is_null());
+    } else {
+        assert_eq!(status, cudnnStatus_t_CUDNN_STATUS_NOT_INITIALIZED);
+        assert_eq!(version, 0);
+        assert!(message.is_null());
+    }
+}
+
+#[cfg(feature = "nccl")]
+#[test]
+fn nccl_version_and_error_string() {
+    use cuda_bindings::*;
+    let mut version = 0;
+    let status = unsafe { ncclGetVersion(&mut version) };
+    let message = unsafe { ncclGetErrorString(status) };
+    assert_eq!(is_nccl_available(), nccl_load_error().is_none());
+    if is_nccl_available() {
+        assert_eq!(status, ncclResult_t_ncclSuccess);
+        assert!(version > 0);
+        assert!(!message.is_null());
+    } else {
+        assert_eq!(status, ncclResult_t_ncclSystemError);
+        assert!(message.is_null());
+    }
+}
+
+#[cfg(feature = "cufft")]
+#[test]
+fn cufft_version() {
+    use cuda_bindings::*;
+    let mut version = 0;
+    let status = unsafe { cufftGetVersion(&mut version) };
+    assert_eq!(is_cufft_available(), cufft_load_error().is_none());
+    if is_cufft_available() {
+        assert_eq!(status, cufftResult_t_CUFFT_SUCCESS);
+        assert!(version > 0);
+    } else {
+        assert_eq!(status, cufftResult_t_CUFFT_SETUP_FAILED);
+    }
+}
