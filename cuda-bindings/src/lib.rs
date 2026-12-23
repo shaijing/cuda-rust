@@ -4,9 +4,10 @@
 //! CUDA toolkit bindings with dynamic library loading.
 //!
 //! Types, enums, and constants are generated at build time from CUDA headers
-//! via `bindgen`. The CUDA driver (`libcuda`) and cuRAND (`libcurand`)
-//! libraries are loaded **dynamically at runtime** via `libloading`, so they
-//! do not need to be present at build time.
+//! via `bindgen`. The driver and cuRAND are always enabled. Features
+//! `profiler`, `nvrtc`, `cublas`, `cublaslt`, and `runtime` add optional APIs.
+//! Libraries are loaded independently on first use via `libloading`.
+//! Only the corresponding headers are needed at build time.
 
 #![allow(non_upper_case_globals)]
 #![allow(non_camel_case_types)]

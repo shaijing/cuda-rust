@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2021-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Runtime loading policy for CUDA driver and cuRAND.
+//! Runtime loading policy for CUDA libraries.
 //!
 //! Bindgen-generated wrappers own the ABI surface and function signatures.
 //! This module only chooses library names, caches the generated wrappers, and
@@ -182,3 +182,99 @@ pub fn curand_load_error() -> Option<&'static DynLoadError> {
 
 include!(concat!(env!("OUT_DIR"), "/cuda_driver_shims.rs"));
 include!(concat!(env!("OUT_DIR"), "/curand_shims.rs"));
+
+// Keep each library independent. A missing optional library must not prevent
+// any of the other APIs from loading.
+#[allow(unused_macros)]
+macro_rules! toolkit_api {
+    ($module:ident, $api:ident, $loader:ident, $available:ident, $error:ident,
+     $lib:literal, $dll:literal) => {
+        #[allow(dead_code)]
+        mod $module {
+            use super::*;
+            include!(concat!(
+                env!("OUT_DIR"),
+                "/",
+                stringify!($module),
+                "_api.rs"
+            ));
+        }
+
+        impl GeneratedApi for $module::$api {
+            unsafe fn open(path: &str) -> Result<Self, libloading::Error> {
+                unsafe { Self::new(path) }
+            }
+        }
+
+        fn $loader() -> Result<&'static $module::$api, &'static DynLoadError> {
+            static SLOT: OnceLock<Result<$module::$api, DynLoadError>> = OnceLock::new();
+            #[cfg(target_os = "windows")]
+            const NAMES: &[&str] = &[$dll];
+            #[cfg(target_os = "macos")]
+            const NAMES: &[&str] = &[concat!("lib", $lib, ".dylib")];
+            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+            const NAMES: &[&str] = &[concat!("lib", $lib, ".so.13"), concat!("lib", $lib, ".so")];
+            const _: () = assert!(!NAMES.is_empty());
+            cached_api(&SLOT, NAMES)
+        }
+
+        pub fn $available() -> bool {
+            $loader().is_ok()
+        }
+
+        pub fn $error() -> Option<&'static DynLoadError> {
+            $loader().err()
+        }
+
+        include!(concat!(
+            env!("OUT_DIR"),
+            "/",
+            stringify!($module),
+            "_shims.rs"
+        ));
+    };
+}
+
+#[cfg(feature = "nvrtc")]
+toolkit_api!(
+    nvrtc,
+    NvrtcApi,
+    nvrtc_api,
+    is_nvrtc_available,
+    nvrtc_load_error,
+    "nvrtc",
+    "nvrtc64_130_0.dll"
+);
+
+#[cfg(feature = "cublas")]
+toolkit_api!(
+    cublas,
+    CublasApi,
+    cublas_api,
+    is_cublas_available,
+    cublas_load_error,
+    "cublas",
+    "cublas64_13.dll"
+);
+
+#[cfg(feature = "cublaslt")]
+toolkit_api!(
+    cublaslt,
+    CublasLtApi,
+    cublaslt_api,
+    is_cublaslt_available,
+    cublaslt_load_error,
+    "cublasLt",
+    "cublasLt64_13.dll"
+);
+
+#[cfg(feature = "runtime")]
+toolkit_api!(
+    runtime,
+    CudaRuntimeApi,
+    runtime_api,
+    is_runtime_available,
+    runtime_load_error,
+    "cudart",
+    "cudart64_13.dll"
+);

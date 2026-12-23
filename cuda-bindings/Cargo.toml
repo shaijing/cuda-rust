@@ -12,6 +12,13 @@ repository = "https://github.com/NVIDIA/cuda-rust"
 [lib]
 doctest = false
 
+[features]
+profiler = []
+nvrtc = []
+cublas = []
+cublaslt = []
+runtime = []
+
 [dependencies]
 libloading = "0.8"
 

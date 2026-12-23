@@ -42,7 +42,6 @@ struct ApiSpec {
     header_contents: &'static str,
     generated_api: &'static str,
     generated_shims: &'static str,
-    library_name: &'static str,
     api_type: &'static str,
     loader_fn: &'static str,
     /// Returned when the library itself could not be loaded.
@@ -57,10 +56,13 @@ struct ApiSpec {
 const API_SPECS: &[ApiSpec] = &[
     ApiSpec {
         virtual_header: "cuda_driver_wrapper.h",
-        header_contents: "#include <cuda.h>\n",
+        header_contents: if cfg!(feature = "profiler") {
+            "#include <cuda.h>\n#include <cudaProfiler.h>\n"
+        } else {
+            "#include <cuda.h>\n"
+        },
         generated_api: "cuda_driver_api.rs",
         generated_shims: "cuda_driver_shims.rs",
-        library_name: "CudaDriverApi",
         api_type: "CudaDriverApi",
         loader_fn: "cuda_driver",
         not_loaded_expr: "cudaError_enum_CUDA_ERROR_NOT_INITIALIZED",
@@ -72,13 +74,60 @@ const API_SPECS: &[ApiSpec] = &[
         header_contents: "#include <curand.h>\n",
         generated_api: "curand_api.rs",
         generated_shims: "curand_shims.rs",
-        library_name: "CurandApi",
         api_type: "CurandApi",
         loader_fn: "curand_api",
         // curand has no NOT_FOUND analogue; NOT_INITIALIZED covers both.
         not_loaded_expr: "curandStatus_CURAND_STATUS_NOT_INITIALIZED",
         missing_symbol_expr: "curandStatus_CURAND_STATUS_NOT_INITIALIZED",
         function_pattern: "^curand.*",
+    },
+    #[cfg(feature = "nvrtc")]
+    ApiSpec {
+        virtual_header: "nvrtc_wrapper.h",
+        header_contents: "#include <nvrtc.h>\n",
+        generated_api: "nvrtc_api.rs",
+        generated_shims: "nvrtc_shims.rs",
+        api_type: "NvrtcApi",
+        loader_fn: "nvrtc_api",
+        not_loaded_expr: "nvrtcResult_NVRTC_ERROR_INTERNAL_ERROR",
+        missing_symbol_expr: "nvrtcResult_NVRTC_ERROR_INTERNAL_ERROR",
+        function_pattern: "^nvrtc.*",
+    },
+    #[cfg(feature = "cublas")]
+    ApiSpec {
+        virtual_header: "cublas_wrapper.h",
+        header_contents: "#include <cublas_v2.h>\n",
+        generated_api: "cublas_api.rs",
+        generated_shims: "cublas_shims.rs",
+        api_type: "CublasApi",
+        loader_fn: "cublas_api",
+        not_loaded_expr: "cublasStatus_t_CUBLAS_STATUS_NOT_INITIALIZED",
+        missing_symbol_expr: "cublasStatus_t_CUBLAS_STATUS_NOT_SUPPORTED",
+        function_pattern: "^cublas.*",
+    },
+    #[cfg(feature = "cublaslt")]
+    ApiSpec {
+        virtual_header: "cublaslt_wrapper.h",
+        header_contents: "#include <cublasLt.h>\n",
+        generated_api: "cublaslt_api.rs",
+        generated_shims: "cublaslt_shims.rs",
+        api_type: "CublasLtApi",
+        loader_fn: "cublaslt_api",
+        not_loaded_expr: "cublasStatus_t_CUBLAS_STATUS_NOT_INITIALIZED",
+        missing_symbol_expr: "cublasStatus_t_CUBLAS_STATUS_NOT_SUPPORTED",
+        function_pattern: "^cublasLt.*",
+    },
+    #[cfg(feature = "runtime")]
+    ApiSpec {
+        virtual_header: "runtime_wrapper.h",
+        header_contents: "#include <cuda_runtime_api.h>\n#include <cuda_profiler_api.h>\n",
+        generated_api: "runtime_api.rs",
+        generated_shims: "runtime_shims.rs",
+        api_type: "CudaRuntimeApi",
+        loader_fn: "runtime_api",
+        not_loaded_expr: "cudaError_cudaErrorSharedObjectInitFailed",
+        missing_symbol_expr: "cudaError_cudaErrorSharedObjectSymbolNotFound",
+        function_pattern: "^cuda.*",
     },
 ];
 
@@ -90,7 +139,6 @@ fn main() {
 }
 
 fn run() -> Result<(), Box<dyn Error>> {
-    println!("cargo:rerun-if-changed=wrapper.h");
     // Emitting any rerun-if-changed disables cargo's default "rerun on any
     // package change", so the `include!`d selection table needs naming.
     println!("cargo:rerun-if-changed=toolkit_target.rs");
@@ -317,9 +365,39 @@ fn emit_setup_diagnostic(args: std::fmt::Arguments<'_>) {
     }
 }
 
+// The toolkit's Doxygen comments contain array subscripts and bare URLs.
+// Preserve them in rustdoc without interpreting subscripts as Rust links.
+#[derive(Debug)]
+struct ToolkitComments;
+
+impl bindgen::callbacks::ParseCallbacks for ToolkitComments {
+    fn process_comment(&self, comment: &str) -> Option<String> {
+        let mut doc = String::with_capacity(comment.len());
+        for word in comment.split_inclusive(char::is_whitespace) {
+            if word.starts_with("https://") {
+                let url = word.trim_end().trim_end_matches(['.', ',', ')']);
+                doc.push_str(&format!("<{url}>"));
+                doc.push_str(&word[url.len()..]);
+            } else {
+                doc.push_str(&word.replace('[', r"\["));
+            }
+        }
+        Some(doc)
+    }
+}
+
 fn generate_type_bindings(toolkit: &ResolvedToolkit, out_dir: &Path) -> Result<(), Box<dyn Error>> {
-    let bindings = bindgen_builder(toolkit)
-        .header("wrapper.h")
+    let mut builder = bindgen_builder(toolkit);
+    for spec in API_SPECS {
+        builder = builder.header_contents(spec.virtual_header, spec.header_contents);
+    }
+    // glibc math.h exposes these as both macros and enum variants via cuBLAS.
+    // cuBLASLt accepts FILE only by pointer. Keep glibc's private bitfields opaque.
+    let bindings = builder
+        .parse_callbacks(Box::new(ToolkitComments))
+        .opaque_type("_IO_FILE")
+        .blocklist_var("M_.*")
+        .blocklist_var("FP_(NAN|INFINITE|ZERO|SUBNORMAL|NORMAL)")
         .blocklist_function(".*")
         .generate()?;
     let source = bindings.to_string();
@@ -389,7 +467,7 @@ fn generate_dynamic_api(
 ) -> Result<(), Box<dyn Error>> {
     let bindings = bindgen_builder(toolkit)
         .header_contents(spec.virtual_header, spec.header_contents)
-        .dynamic_library_name(spec.library_name)
+        .dynamic_library_name(spec.api_type)
         .dynamic_link_require_all(false)
         .allowlist_function(spec.function_pattern)
         .with_codegen_config(CodegenConfig::FUNCTIONS)
@@ -476,12 +554,35 @@ fn generate_field_shims(
             ReturnType::Type(_, ty) => quote!(-> #ty),
         };
 
+        // Only status-returning APIs can report loader failures directly.
+        let fallback = match &bare_fn.output {
+            ReturnType::Default => Some(quote!()),
+            ReturnType::Type(_, ty) => match ty.as_ref() {
+                Type::Ptr(_) => Some(quote!(::core::ptr::null())),
+                _ => match field_name.to_string().as_str() {
+                    "cublasGetCudartVersion"
+                    | "cublasLtGetCudartVersion"
+                    | "cublasLtGetVersion"
+                    | "cublasLtDisableCpuInstructionsSetMask" => Some(quote!(0)),
+                    "cudaCreateChannelDesc" => Some(quote!(cudaChannelFormatDesc {
+                        x: 0,
+                        y: 0,
+                        z: 0,
+                        w: 0,
+                        f: cudaChannelFormatKind_cudaChannelFormatKindNone
+                    })),
+                    _ => None,
+                },
+            },
+        };
+        let not_loaded_expr = fallback.clone().unwrap_or_else(|| quote!(#not_loaded_expr));
+        let missing_symbol_expr = fallback.unwrap_or_else(|| quote!(#missing_symbol_expr));
+
         // `extern "C"` so a wrapper item coerces to a C function pointer,
         // matching cuda-oxide's original bindings surface (deliberately not
         // "C-unwind": that is a different fn-pointer type and breaks the
         // coercion). Unwinding out of extern "C" aborts, so these bodies
-        // must be panic-free: both failure paths return the API's own
-        // error codes instead.
+        // must be panic-free on both failure paths.
         Some(quote! {
             #[allow(non_snake_case)]
             #[allow(clippy::missing_safety_doc)]
@@ -489,13 +590,9 @@ fn generate_field_shims(
             #[allow(clippy::missing_inline_in_public_items)]
             #[inline]
             pub unsafe extern "C" fn #field_name(#(#arg_defs),*) #ret {
-                match #loader_fn() {
-                    Ok(api) => match &api.#field_name {
-                        Ok(loaded_fn) => unsafe { (*loaded_fn)(#(#arg_names),*) },
-                        Err(_) => #missing_symbol_expr,
-                    },
-                    Err(_) => #not_loaded_expr,
-                }
+                let Ok(api) = #loader_fn() else { return #not_loaded_expr };
+                let Ok(loaded_fn) = &api.#field_name else { return #missing_symbol_expr };
+                unsafe { (*loaded_fn)(#(#arg_names),*) }
             }
         })
     });
