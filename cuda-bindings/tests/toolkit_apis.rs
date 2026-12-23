@@ -201,3 +201,59 @@ fn cutensor_version_and_compute_descriptor() {
         is_cutensor_available()
     );
 }
+
+#[cfg(feature = "nvtx")]
+#[test]
+fn nvtx_marks_and_ranges() {
+    use cuda_bindings::*;
+    let label = c"cuda-bindings NVTX range";
+    unsafe {
+        nvtxInitialize(std::ptr::null());
+        let push = nvtxRangePushA(label.as_ptr());
+        nvtxMarkA(c"cuda-bindings NVTX marker".as_ptr());
+        let pop = nvtxRangePop();
+        // Without an attached tool NVTX does not track the range stack.
+        assert_eq!(push, pop);
+    }
+}
+
+#[cfg(feature = "cupti")]
+#[test]
+fn cupti_version_and_parameter_size() {
+    use cuda_bindings::*;
+    // The ABI size ends at the last field, excluding any trailing padding.
+    assert_eq!(
+        CUpti_Device_GetChipName_Params_STRUCT_SIZE,
+        std::mem::offset_of!(CUpti_Device_GetChipName_Params, pChipName)
+            + size_of::<*const std::ffi::c_char>()
+    );
+    let mut version = 0;
+    let status = unsafe { cuptiGetVersion(&mut version) };
+    assert_eq!(is_cupti_available(), cupti_load_error().is_none());
+    if is_cupti_available() {
+        assert_eq!(status, CUptiResult_CUPTI_SUCCESS);
+        assert!(version > 0);
+    } else {
+        assert_eq!(status, CUptiResult_CUPTI_ERROR_NOT_INITIALIZED);
+    }
+}
+
+#[cfg(feature = "cufile")]
+#[test]
+fn cufile_version_and_io_errors() {
+    use cuda_bindings::*;
+    let mut version = 0;
+    let status = unsafe { cuFileGetVersion(&mut version) };
+    assert_eq!(is_cufile_available(), cufile_load_error().is_none());
+    if is_cufile_available() {
+        assert_eq!(status.err, CUfileOpError_CU_FILE_SUCCESS);
+        assert!(version > 0);
+    } else {
+        assert_eq!(status.err, CUfileOpError_CU_FILE_DRIVER_NOT_INITIALIZED);
+        assert_eq!(status.cu_err, 0);
+        // A cached failure returns before dispatching to the native function.
+        let bytes = unsafe { cuFileRead(std::ptr::null_mut(), std::ptr::null_mut(), 0, 0, 0) };
+        assert_eq!(bytes, -(status.err as isize));
+        assert_eq!(unsafe { cuFileUseCount() }, -1);
+    }
+}

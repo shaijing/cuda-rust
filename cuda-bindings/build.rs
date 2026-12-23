@@ -53,6 +53,21 @@ struct ApiSpec {
     function_pattern: &'static str,
 }
 
+#[cfg(feature = "nvtx")]
+const NVTX_HEADER: &str = "#define NVTX_NO_IMPL\n#include <nvtx3/nvToolsExt.h>\n";
+
+#[cfg(feature = "cupti")]
+const CUPTI_HEADER: &str = r#"
+#include <stdbool.h>
+#include <cupti.h>
+#include <cupti_pcsampling.h>
+#include <cupti_pmsampling.h>
+#include <cupti_profiler_host.h>
+#include <cupti_range_profiler.h>
+#include <cupti_sass_metrics.h>
+#include <cupti_target.h>
+"#;
+
 const API_SPECS: &[ApiSpec] = &[
     ApiSpec {
         virtual_header: "cuda_driver_wrapper.h",
@@ -213,6 +228,30 @@ const API_SPECS: &[ApiSpec] = &[
         missing_symbol_expr: "cutensorStatus_t_CUTENSOR_STATUS_NOT_SUPPORTED",
         function_pattern: "^cutensor.*",
     },
+    #[cfg(feature = "cupti")]
+    ApiSpec {
+        virtual_header: "cupti_wrapper.h",
+        header_contents: CUPTI_HEADER,
+        generated_api: "cupti_api.rs",
+        generated_shims: "cupti_shims.rs",
+        api_type: "CuptiApi",
+        loader_fn: "cupti_api",
+        not_loaded_expr: "CUptiResult_CUPTI_ERROR_NOT_INITIALIZED",
+        missing_symbol_expr: "CUptiResult_CUPTI_ERROR_NOT_SUPPORTED",
+        function_pattern: "^cupti.*",
+    },
+    #[cfg(feature = "cufile")]
+    ApiSpec {
+        virtual_header: "cufile_wrapper.h",
+        header_contents: "#include <cufile.h>\n",
+        generated_api: "cufile_api.rs",
+        generated_shims: "cufile_shims.rs",
+        api_type: "CufileApi",
+        loader_fn: "cufile_api",
+        not_loaded_expr: "CUfileError_t { err: CUfileOpError_CU_FILE_DRIVER_NOT_INITIALIZED, cu_err: 0 }",
+        missing_symbol_expr: "CUfileError_t { err: CUfileOpError_CU_FILE_PLATFORM_NOT_SUPPORTED, cu_err: 0 }",
+        function_pattern: "^cuFile.*",
+    },
 ];
 
 fn main() {
@@ -257,6 +296,8 @@ fn run() -> Result<(), Box<dyn Error>> {
     let out_dir = Path::new(&out_dir);
 
     generate_type_bindings(&toolkit, out_dir)?;
+    #[cfg(feature = "nvtx")]
+    generate_nvtx(&toolkit, out_dir)?;
     for spec in API_SPECS {
         generate_dynamic_api(&toolkit, out_dir, spec)?;
     }
@@ -452,9 +493,16 @@ fn emit_setup_diagnostic(args: std::fmt::Arguments<'_>) {
 // The toolkit's Doxygen comments contain array subscripts and bare URLs.
 // Preserve them in rustdoc without interpreting subscripts as Rust links.
 #[derive(Debug)]
-struct ToolkitComments;
+struct ToolkitCallbacks;
 
-impl bindgen::callbacks::ParseCallbacks for ToolkitComments {
+impl bindgen::callbacks::ParseCallbacks for ToolkitCallbacks {
+    #[cfg(feature = "cupti")]
+    fn item_name(&self, item: bindgen::callbacks::ItemInfo<'_>) -> Option<String> {
+        item.name
+            .strip_prefix("cuda_bindings_size_")
+            .map(str::to_owned)
+    }
+
     fn process_comment(&self, comment: &str) -> Option<String> {
         let mut doc = String::with_capacity(comment.len());
         for word in comment.split_inclusive(char::is_whitespace) {
@@ -466,8 +514,69 @@ impl bindgen::callbacks::ParseCallbacks for ToolkitComments {
                 doc.push_str(&word.replace('[', r"\["));
             }
         }
-        Some(doc)
+        // Doxygen placeholders and unclosed list items are not valid rustdoc HTML.
+        Some(
+            doc.replace("<subscriberName>", "`<subscriberName>`")
+                .replace("<delimiter>", "`<delimiter>`")
+                .replace("<li>", "- ")
+                .replace("<ul>", "")
+                .replace("</ul>", ""),
+        )
     }
+}
+
+#[cfg(feature = "nvtx")]
+fn generate_nvtx(toolkit: &ResolvedToolkit, out_dir: &Path) -> Result<(), Box<dyn Error>> {
+    println!("cargo:rerun-if-changed=src/nvtx.c");
+    cc::Build::new()
+        .include(&toolkit.include_dir)
+        .file("src/nvtx.c")
+        .compile("cuda_bindings_nvtx");
+    if env::var("CARGO_CFG_TARGET_OS")? == "linux" {
+        println!("cargo:rustc-link-lib=dl");
+    }
+    bindgen_builder(toolkit)
+        .header_contents("nvtx_wrapper.h", NVTX_HEADER)
+        .allowlist_function("^nvtx.*")
+        .with_codegen_config(CodegenConfig::FUNCTIONS)
+        .generate()?
+        .write_to_file(out_dir.join("nvtx_api.rs"))?;
+    Ok(())
+}
+
+// CUPTI uses offsetof(last field) + sizeof(last field), excluding tail
+// padding. Let Clang evaluate the installed headers' size macros for the target.
+#[cfg(feature = "cupti")]
+fn cupti_sizes(toolkit: &ResolvedToolkit) -> Result<String, Box<dyn Error>> {
+    let mut names = std::collections::BTreeSet::new();
+    for file in fs::read_dir(&toolkit.include_dir)? {
+        let path = file?.path();
+        let Some(header) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !header.starts_with("cupti_") || !header.ends_with(".h") {
+            continue;
+        }
+        for line in fs::read_to_string(path)?.lines() {
+            let mut words = line.split_whitespace();
+            if let (Some("#define"), Some(name)) = (words.next(), words.next()) {
+                if name.starts_with("CUpti_")
+                    && (name.ends_with("_STRUCT_SIZE") || name.ends_with("ParamsSize"))
+                {
+                    names.insert(name.to_owned());
+                }
+            }
+        }
+    }
+    let mut header = String::new();
+    for name in names {
+        header.push_str(&format!(
+            "#ifdef {name}\n\
+             static const size_t cuda_bindings_size_{name} = {name};\n\
+             #endif\n"
+        ));
+    }
+    Ok(header)
 }
 
 fn generate_type_bindings(toolkit: &ResolvedToolkit, out_dir: &Path) -> Result<(), Box<dyn Error>> {
@@ -475,10 +584,14 @@ fn generate_type_bindings(toolkit: &ResolvedToolkit, out_dir: &Path) -> Result<(
     for spec in API_SPECS {
         builder = builder.header_contents(spec.virtual_header, spec.header_contents);
     }
+    #[cfg(feature = "cupti")]
+    let builder = builder.header_contents("cupti_sizes.h", &cupti_sizes(toolkit)?);
+    #[cfg(feature = "nvtx")]
+    let builder = builder.header_contents("nvtx_wrapper.h", NVTX_HEADER);
     // glibc math.h exposes these as both macros and enum variants via cuBLAS.
     // cuBLASLt accepts FILE only by pointer. Keep glibc's private bitfields opaque.
     let bindings = builder
-        .parse_callbacks(Box::new(ToolkitComments))
+        .parse_callbacks(Box::new(ToolkitCallbacks))
         .opaque_type("_IO_FILE")
         .blocklist_var("M_.*")
         .blocklist_var("FP_(NAN|INFINITE|ZERO|SUBNORMAL|NORMAL)")
@@ -701,6 +814,7 @@ fn generate_field_shims(
                 // CUDA library version queries return size_t, not an API status.
                 Type::Path(path) if path.path.is_ident("usize") => Some(quote!(0)),
                 _ => match field_name.to_string().as_str() {
+                    "cuFileUseCount" => Some(quote!(-1)),
                     // These getters return enum values directly. Zero and the
                     // cuSPARSE error codes can both be valid descriptor values.
                     "cusparseGetMatDiagType"
@@ -719,8 +833,16 @@ fn generate_field_shims(
                 },
             },
         };
-        let not_loaded_expr = fallback.clone().unwrap_or_else(|| quote!(#not_loaded_expr));
-        let missing_symbol_expr = fallback.unwrap_or_else(|| quote!(#missing_symbol_expr));
+        // cuFile byte counts encode the negative CUfileOpError directly.
+        let io_error = |err: &Expr| quote!(-((#err).err as isize));
+        let (not_loaded_expr, missing_symbol_expr) = match field_name.to_string().as_str() {
+            "cuFileRead" | "cuFileWrite" | "cuFileReadv" | "cuFileWritev" => {
+                (io_error(not_loaded_expr), io_error(missing_symbol_expr))
+            }
+            _ => (quote!(#not_loaded_expr), quote!(#missing_symbol_expr)),
+        };
+        let not_loaded_expr = fallback.clone().unwrap_or(not_loaded_expr);
+        let missing_symbol_expr = fallback.unwrap_or(missing_symbol_expr);
 
         // `extern "C"` so a wrapper item coerces to a C function pointer,
         // matching cuda-oxide's original bindings surface (deliberately not

@@ -40,6 +40,9 @@ functions with Cargo features. All functions are exported directly from
 | `cusolver` | `cusolverDn.h`, `cusolverSp.h`, `cusolverRf.h` | cuSOLVER 12 | `is_cusolver_available()` |
 | `cusolvermg` | `cusolverMg.h` | cuSOLVERMg 12 | `is_cusolvermg_available()` |
 | `cutensor` | `cutensor.h` | cuTENSOR 2 | `is_cutensor_available()` |
+| `nvtx` | `nvtx3/nvToolsExt.h` | NVTX 3 | Built into the crate |
+| `cupti` | `cupti.h` and CUPTI profiling and sampling headers | CUPTI 13 | `is_cupti_available()` |
+| `cufile` | `cufile.h` | cuFile 0 (Linux) | `is_cufile_available()` |
 
 For example, to compile and test the optional APIs without a GPU, run
 `cargo test -p cuda-bindings --all-features --test toolkit_apis` from the
@@ -73,7 +76,27 @@ Compute descriptors are exported by the shared library. Use the accessor
 `CUTENSOR_COMPUTE_DESC_32F()`, for example, and check for a null pointer
 before passing the descriptor to an operation.
 
-Each library loads on first use and caches the result. The availability
+### Instrumentation and storage
+
+The `nvtx` feature compiles the header-only NVTX 3 implementation with a
+target C compiler. No separate NVTX shared library is required. Calls work
+without an attached profiler and can be captured by Nsight Systems.
+
+For CUPTI parameter structs, set `structSize` from the matching header
+constant, such as `CUpti_Device_GetChipName_Params_STRUCT_SIZE`. These
+constants exclude trailing padding and can differ from Rust's `size_of`.
+
+The `cufile` feature requires Linux and the GPUDirect Storage development
+headers. Loading the library alone does not establish whether a particular
+device and filesystem support direct transfers.
+
+```bash
+cargo test -p cuda-bindings --features nvtx,cupti,cufile --test toolkit_apis
+```
+
+### Dynamic loading
+
+Each dynamic library loads on first use and caches the result. The availability
 checks report whether the library loaded. Individual symbols can still be
 missing. Use the corresponding load error accessor (for example,
 `nvrtc_load_error()`) to diagnose library loading failures.
@@ -90,6 +113,12 @@ missing. Use the corresponding load error accessor (for example,
 | cuSPARSE | `CUSPARSE_STATUS_NOT_INITIALIZED` | `CUSPARSE_STATUS_NOT_SUPPORTED` |
 | cuSOLVER and cuSOLVERMg | `CUSOLVER_STATUS_NOT_INITIALIZED` | `CUSOLVER_STATUS_NOT_SUPPORTED` |
 | cuTENSOR | `CUTENSOR_STATUS_NOT_INITIALIZED` | `CUTENSOR_STATUS_NOT_SUPPORTED` |
+| CUPTI | `CUPTI_ERROR_NOT_INITIALIZED` | `CUPTI_ERROR_NOT_SUPPORTED` |
+| cuFile | `CU_FILE_DRIVER_NOT_INITIALIZED` | `CU_FILE_PLATFORM_NOT_SUPPORTED` |
+
+For cuFile, inspect `CUfileError_t.err`. On loader failure, `cu_err` is zero.
+The scalar and vectored read/write calls return the negative cuFile error
+code, and `cuFileUseCount` returns `-1`.
 
 The cuSPARSE descriptor getters `cusparseGetMatType`, `cusparseGetMatDiagType`,
 `cusparseGetMatFillMode` and `cusparseGetMatIndexBase` return an enum directly.

@@ -386,3 +386,27 @@ toolkit_api!(
 
 #[cfg(feature = "cutensor")]
 pub(crate) use cutensor::cutensor_descriptor;
+
+#[cfg(feature = "cupti")]
+toolkit_api!(
+    cupti,
+    CuptiApi,
+    cupti_api,
+    is_cupti_available,
+    cupti_load_error,
+    "cupti",
+    13,
+    "cupti64_13.dll"
+);
+
+#[cfg(feature = "cufile")]
+toolkit_api!(
+    cufile,
+    CufileApi,
+    cufile_api,
+    is_cufile_available,
+    cufile_load_error,
+    "cufile",
+    0,
+    "cufile.dll"
+);
