@@ -19,6 +19,7 @@ mod select;
 mod tests;
 
 pub use arch::arch_satisfies;
+pub(crate) use detect::detect_module_requirements_in_llvm_text;
 pub use detect::{detect_features_in_llvm_text, detect_module_requirements_in_llvm_file};
 pub use features::{DetectedFeatures, ModuleRequirements};
 pub(crate) use generated_requirements::{

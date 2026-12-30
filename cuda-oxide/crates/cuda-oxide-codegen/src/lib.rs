@@ -8,7 +8,8 @@
 //! The only supported public surface is [`experimental`]. It accepts a module
 //! assembled from cuda-oxide's `dialect-mir` and `dialect-nvvm` operations and
 //! produces PTX through the same MIR preparation, lowering, and LLVM tools as
-//! the rustc frontend.
+//! the rustc frontend. Callers that embed LLVM can stop after IR export
+//! and own the remaining steps through [`experimental::lower_to_llvm_ir`].
 //!
 //! This crate intentionally has no rustc linkage. It does not require
 //! `rustc_private` or a toolchain pin matched to `rustc_driver`.
@@ -85,9 +86,28 @@ mod warp_aggregate_constant_fp_atomics;
 /// # }
 /// ```
 ///
+/// # In-memory LLVM export
+///
+/// [`lower_to_llvm_ir`](experimental::lower_to_llvm_ir) takes the major version
+/// of the consuming LLVM library and runs without tool discovery. The returned
+/// [`LlvmArtifact`](experimental::LlvmArtifact) owns the LLVM assembly and the
+/// symbols that must survive internalization. The caller performs any required
+/// libdevice link, LLVM optimization and PTX emission.
+///
+/// ```
+/// use cuda_oxide_codegen::experimental::{
+///     CodegenModule, CompileError, CompileOptions, LlvmArtifact, Target, lower_to_llvm_ir,
+/// };
+///
+/// fn export(module: CodegenModule) -> Result<LlvmArtifact, CompileError> {
+///     let options = CompileOptions::new(Target::parse("sm_89")?);
+///     lower_to_llvm_ir(module, &options, 23)
+/// }
+/// ```
+///
 /// # LLVM tools
 ///
-/// Compilation shells out to `llc` and, for
+/// PTX compilation shells out to `llc` and, for
 /// [`Optimization::O2`](experimental::Optimization::O2), a matching `opt`.
 /// LLVM 21 is the general floor; targets that require PTX 9.0 need LLVM 22.
 /// [`Toolchain`](experimental::Toolchain) discovers these programs explicitly
@@ -95,9 +115,9 @@ mod warp_aggregate_constant_fp_atomics;
 ///
 /// # Execution model
 ///
-/// Compilation is synchronous. V1 has no cache, cancellation, or link step.
-/// A module is cloned before destructive compiler passes, so the caller's IR
-/// remains available and may be compiled repeatedly. Different threads may
+/// Compilation is synchronous and has no cache or cancellation.
+/// [`Compiler::compile`](experimental::Compiler::compile) clones the input for
+/// reuse. Owned compilation and LLVM export consume it. Different threads may
 /// create and compile independent
 /// [`CodegenModule`](experimental::CodegenModule) values in place; the backend
 /// has no global compilation lock. A module itself is not promised to be
@@ -105,7 +125,8 @@ mod warp_aggregate_constant_fp_atomics;
 pub mod experimental {
     pub use crate::api::{
         CodegenModule, Compilation, CompilationStage, CompileError, CompileOptions, Compiler,
-        DebugInfo, Diagnostic, DiagnosticLevel, Linking, Optimization, Target, Toolchain,
+        DebugInfo, Diagnostic, DiagnosticLevel, Linking, LlvmArtifact, Optimization, Target,
+        Toolchain, lower_to_llvm_ir,
     };
 }
 

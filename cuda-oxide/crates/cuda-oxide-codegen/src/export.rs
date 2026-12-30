@@ -300,7 +300,9 @@ pub fn render_llvm_ir(
         .map(|exported| exported.llvm_ir)
 }
 
-fn render_exported_llvm_ir(
+/// Render the module and its external roots together. In-memory consumers
+/// need both to preserve kernel visibility during internalization.
+pub(crate) fn render_exported_llvm_ir(
     ctx: &Context,
     module_op_ptr: Ptr<Operation>,
     device_externs: &[DeviceExternDecl],

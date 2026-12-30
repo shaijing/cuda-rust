@@ -8,8 +8,8 @@
 #![cfg(unix)]
 
 use cuda_oxide_codegen::experimental::{
-    CodegenModule, CompilationStage, CompileError, CompileOptions, Compiler, DiagnosticLevel,
-    Optimization, Target, Toolchain,
+    CodegenModule, CompilationStage, CompileError, CompileOptions, Compiler, DebugInfo,
+    DiagnosticLevel, Linking, Optimization, Target, Toolchain, lower_to_llvm_ir,
 };
 use dialect_mir::ops::{MirCallOp, MirFuncOp, MirReturnOp};
 use pliron::{
@@ -86,6 +86,7 @@ while [ "$#" -gt 0 ]; do
   esac
   shift
 done
+cp "$input" "$0.input" || exit 1
 cp "$input" "$out"
 "#,
             )
@@ -887,4 +888,125 @@ fn tool_failures_capture_stderr_as_structured_errors() {
     ));
     assert_eq!(error.stage(), CompilationStage::Optimization);
     assert_eq!(module_text(&module), before);
+}
+
+/// Export a marked kernel without a toolchain and keep its public root.
+/// A downstream optimizer may add more demanding instructions.
+#[test]
+fn llvm_ir_export_retains_roots_and_checks_final_requirements() {
+    let mut module = CodegenModule::new("direct").unwrap();
+    add_empty_function(&mut module, true);
+    let options = CompileOptions::new(Target::parse("sm_80").unwrap());
+    let artifact = lower_to_llvm_ir(module, &options, 23).unwrap();
+    assert_eq!(artifact.target(), options.target());
+    assert_eq!(artifact.public_symbols(), ["empty"]);
+    assert!(!artifact.needs_libdevice());
+    assert!(artifact.diagnostics().is_empty());
+    assert!(
+        artifact
+            .llvm_ir()
+            .contains("target triple = \"nvptx64-nvidia-cuda\"")
+    );
+    assert!(
+        artifact
+            .llvm_ir()
+            .contains("define ptx_kernel void @empty(")
+    );
+    assert_eq!(artifact.ptx_feature(), None);
+    assert_eq!(artifact.ptx_feature_for(artifact.llvm_ir()).unwrap(), None);
+    let final_ir = format!(
+        "{}\ndefine void @extra() {{\n %p = call ptr @llvm.stacksave.p0()\n ret void\n}}\ndeclare ptr @llvm.stacksave.p0()\n",
+        artifact.llvm_ir()
+    );
+    assert_eq!(artifact.ptx_feature_for(&final_ir).unwrap(), Some("+ptx73"));
+    assert!(artifact.into_llvm_ir().contains("@empty("));
+}
+
+/// The compiler method uses the recorded LLVM version only.
+/// Remove the fake tool before export and leave O2 enabled without opt.
+#[test]
+fn llvm_ir_export_does_not_run_tools() {
+    let compiler = FakeTools::successful(false).compiler();
+    assert!(!compiler.toolchain().llc_path().exists());
+    let mut module = CodegenModule::new("no_tools").unwrap();
+    add_empty_function(&mut module, true);
+    let options = CompileOptions::new(Target::parse("sm_90a").unwrap());
+    let artifact = compiler.lower_to_llvm_ir(module, &options).unwrap();
+    assert_eq!(artifact.target().sm(), "sm_90a");
+    assert_eq!(artifact.public_symbols(), ["empty"]);
+}
+
+/// Reject invalid versions and conflicting debug settings before export.
+/// A valid full-debug request raises the target feature for sm_80.
+#[test]
+fn llvm_ir_export_validates_version_and_debug_policy() {
+    let kernel = || {
+        let mut module = CodegenModule::new("debug_policy").unwrap();
+        add_empty_function(&mut module, true);
+        module
+    };
+    let options = CompileOptions::new(Target::parse("sm_80").unwrap());
+    assert!(matches!(
+        lower_to_llvm_ir(kernel(), &options, 20),
+        Err(CompileError::Toolchain { .. })
+    ));
+    let newer = CompileOptions::new(Target::parse("sm_110").unwrap());
+    let err = lower_to_llvm_ir(kernel(), &newer, 21).unwrap_err();
+    assert!(err.to_string().contains("requires LLVM 22"), "{err}");
+    let debug = options.with_debug_info(DebugInfo::Full);
+    assert!(matches!(
+        lower_to_llvm_ir(kernel(), &debug, 23),
+        Err(CompileError::InvalidOptions { .. })
+    ));
+    let debug = debug.with_optimization(Optimization::None);
+    let artifact = lower_to_llvm_ir(kernel(), &debug, 23).unwrap();
+    assert_eq!(artifact.ptx_feature(), Some("+ptx78"));
+}
+
+/// The caller must explicitly opt in to resolving CUDA math calls.
+/// The opt-in cannot admit an unrelated external device function.
+#[test]
+fn llvm_ir_export_defers_only_requested_libdevice_linking() {
+    let options = CompileOptions::new(Target::parse("sm_89").unwrap());
+    let mut module = CodegenModule::new("reject_math").unwrap();
+    add_exp_call(&mut module);
+    assert!(matches!(
+        lower_to_llvm_ir(module, &options, 23),
+        Err(CompileError::UnsupportedLinking { symbols }) if symbols == ["__nv_expf"]
+    ));
+    let options = options.with_linking(Linking::Libdevice);
+    let mut module = CodegenModule::new("caller_links_math").unwrap();
+    add_exp_call(&mut module);
+    let artifact = lower_to_llvm_ir(module, &options, 23).unwrap();
+    assert!(artifact.needs_libdevice());
+    assert!(artifact.llvm_ir().contains("@__nv_expf("));
+
+    let mut module = CodegenModule::new("no_math").unwrap();
+    add_empty_function(&mut module, true);
+    assert!(
+        !lower_to_llvm_ir(module, &options, 23)
+            .unwrap()
+            .needs_libdevice()
+    );
+    let mut module = CodegenModule::new("other_extern").unwrap();
+    add_llvm_declaration(&mut module, "other");
+    assert!(matches!(
+        lower_to_llvm_ir(module, &options, 23),
+        Err(CompileError::UnsupportedLinking { symbols }) if symbols == ["other"]
+    ));
+}
+
+/// Compare bytes before the external optimizer runs. This catches drift
+/// between the in-memory exporter and the file path used for PTX.
+#[test]
+fn llvm_ir_export_matches_optimizer_input() {
+    let tools = FakeTools::successful(true);
+    let compiler = tools.compiler();
+    let options = CompileOptions::new(Target::parse("sm_89").unwrap());
+    let mut module = CodegenModule::new("same_ir").unwrap();
+    add_empty_function(&mut module, true);
+    compiler.compile(&mut module, &options).unwrap();
+    let input = std::fs::read_to_string(tools.root.join("opt.input")).unwrap();
+    let artifact = compiler.lower_to_llvm_ir(module, &options).unwrap();
+    assert_eq!(artifact.llvm_ir(), input);
 }

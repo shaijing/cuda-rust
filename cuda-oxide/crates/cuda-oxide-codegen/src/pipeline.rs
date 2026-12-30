@@ -15,8 +15,8 @@ use crate::cutlass_backend::{
 use crate::error::PipelineError;
 use crate::export::{
     DebugExport, DeviceExternDecl, ExportTarget, export_llvm_ir,
-    function_local_static_placement_for_llc, module_uses_libdevice, render_llvm_ir,
-    resolve_nvvm_target_with_generated, unresolved_external_symbols,
+    function_local_static_placement_for_llc, module_uses_libdevice, render_exported_llvm_ir,
+    render_llvm_ir, resolve_nvvm_target_with_generated, unresolved_external_symbols,
     unresolved_libdevice_ptx_declarations, validate_nvvm_debug_support,
 };
 use crate::generated::{
@@ -102,6 +102,18 @@ enum ToolchainPolicy<'a> {
     Explicit(&'a LlvmToolchain),
 }
 
+/// A file build carries its tools and output paths together. A downstream
+/// LLVM consumer supplies only the version needed to select the IR dialect.
+#[derive(Clone, Copy)]
+enum Destination<'a> {
+    /// Publish artifacts through the selected toolchain.
+    /// Only this route may discover libdevice or touch output files.
+    Files(OutputFiles<'a>, ToolchainPolicy<'a>),
+    /// Stop before LLVM linking and optimization.
+    /// The version belongs to the caller's embedded LLVM.
+    LlvmIr(u32),
+}
+
 /// Backend controls whose device hint has passed the shared input boundary.
 /// Fields and construction stay private so controls and proof cannot disagree.
 pub(crate) struct ValidatedBackendOptions<'a> {
@@ -148,8 +160,7 @@ pub struct ModulePipelineRequest<'a> {
     output_policy: OutputPolicy,
     backend: &'a BackendOptions,
     debug_kind: DebugKind,
-    toolchain: ToolchainPolicy<'a>,
-    files: OutputFiles<'a>,
+    destination: Destination<'a>,
     trace: PipelineTrace,
     generated_marker_policy: GeneratedMarkerPolicy,
     cutlass_backend: Option<&'a CutlassBackendConfig>,
@@ -176,8 +187,7 @@ impl<'a> ModulePipelineRequest<'a> {
             output_policy: OutputPolicy::ExternalLinkAllowed { request_nvvm_ir },
             backend,
             debug_kind,
-            toolchain: ToolchainPolicy::Discover,
-            files,
+            destination: Destination::Files(files, ToolchainPolicy::Discover),
             trace,
             generated_marker_policy: GeneratedMarkerPolicy::Required,
             cutlass_backend,
@@ -201,13 +211,28 @@ impl<'a> ModulePipelineRequest<'a> {
         allow_libdevice: bool,
         files: OutputFiles<'a>,
     ) -> Self {
+        Self::standalone(
+            backend,
+            debug_kind,
+            allow_libdevice,
+            Destination::Files(files, ToolchainPolicy::Explicit(toolchain)),
+        )
+    }
+
+    /// Both standalone outputs run identical preparation and lowering passes.
+    /// Only the owner of the final LLVM steps differs.
+    fn standalone(
+        backend: &'a BackendOptions,
+        debug_kind: DebugKind,
+        allow_libdevice: bool,
+        destination: Destination<'a>,
+    ) -> Self {
         Self {
             device_externs: &[],
             output_policy: OutputPolicy::SelfContainedPtx { allow_libdevice },
             backend,
             debug_kind,
-            toolchain: ToolchainPolicy::Explicit(toolchain),
-            files,
+            destination,
             trace: PipelineTrace::default(),
             generated_marker_policy: GeneratedMarkerPolicy::Optional,
             cutlass_backend: None,
@@ -244,6 +269,62 @@ pub struct ModulePipelineOutput {
     pub warnings: Vec<mir_transforms::unroll::HintWarning>,
 }
 
+/// Verified NVPTX input, with the facts needed for downstream codegen.
+/// Retain typed requirements that cannot be recovered from LLVM syntax.
+pub(crate) struct LlvmIrOutput {
+    /// LLVM text and externally visible roots from the same export.
+    /// The text has not been linked or optimized by LLVM.
+    pub(crate) exported: llvm_export::export::ExportedModule,
+    /// Architecture checked against the source and the consuming LLVM.
+    /// Its suffix must survive target-machine construction.
+    pub(crate) target: cuda_target_spec::CudaArch,
+    /// Source requirements retained across downstream transformations.
+    /// Optimizing away a call cannot relax its target contract.
+    pub(crate) requirements: crate::target::ModuleRequirements,
+    /// Typed intrinsic contracts captured before MIR lowering.
+    /// Recheck these against the final PTX version after optimization.
+    pub(crate) generated: crate::generated::GeneratedModuleRequirements,
+    /// Whether CUDA math calls remain for the downstream linker.
+    /// No toolkit lookup is performed for this output.
+    pub(crate) needs_libdevice: bool,
+    /// Loop annotations the preparation passes could not honor.
+    /// The standalone API converts these to structured diagnostics.
+    pub(crate) warnings: Vec<mir_transforms::unroll::HintWarning>,
+}
+
+/// Results correspond to the two destinations. The file API used by
+/// mir-importer stays independent of the downstream LLVM representation.
+enum PipelineResult {
+    /// Artifacts were published to the requested paths.
+    /// The caller receives their format and diagnostics.
+    Files(ModulePipelineOutput),
+    /// The caller owns the LLVM module and all subsequent steps.
+    /// No artifact paths are needed.
+    LlvmIr(LlvmIrOutput),
+}
+
+/// Lower through the shared pipeline without probing LLVM or CUDA tools.
+/// The caller's LLVM major controls debug metadata and target checks.
+pub(crate) fn lower_module_to_llvm_ir(
+    ctx: &mut Context,
+    module: Ptr<Operation>,
+    backend: &BackendOptions,
+    debug_kind: DebugKind,
+    allow_libdevice: bool,
+    llvm_major: u32,
+) -> Result<LlvmIrOutput, PipelineError> {
+    let request = ModulePipelineRequest::standalone(
+        backend,
+        debug_kind,
+        allow_libdevice,
+        Destination::LlvmIr(llvm_major),
+    );
+    match run_pipeline(ctx, module, &request)? {
+        PipelineResult::LlvmIr(output) => Ok(output),
+        PipelineResult::Files(_) => unreachable!("LLVM export cannot publish files"),
+    }
+}
+
 /// Compile a `dialect-mir` module to PTX, NVVM IR, or a CUTLASS cubin.
 #[doc(hidden)]
 pub fn compile_translated_module(
@@ -251,7 +332,24 @@ pub fn compile_translated_module(
     module: Ptr<Operation>,
     request: &ModulePipelineRequest<'_>,
 ) -> Result<ModulePipelineOutput, PipelineError> {
+    match run_pipeline(ctx, module, request)? {
+        PipelineResult::Files(output) => Ok(output),
+        PipelineResult::LlvmIr(_) => unreachable!("file builds always publish their output"),
+    }
+}
+
+/// Prepare and verify the same module for either destination.
+/// In-memory export returns before tool discovery and artifact publication.
+fn run_pipeline(
+    ctx: &mut Context,
+    module: Ptr<Operation>,
+    request: &ModulePipelineRequest<'_>,
+) -> Result<PipelineResult, PipelineError> {
     let mut validated = ValidatedBackendOptions::new(request.backend)?;
+    let mlir_path = match request.destination {
+        Destination::Files(files, _) => files.mlir,
+        Destination::LlvmIr(_) => None,
+    };
 
     if request.trace.dump_mir {
         request
@@ -318,7 +416,7 @@ pub fn compile_translated_module(
     // preparation can fold away their operations or erase their pointee types.
     let precheck_profile = match (request.cutlass_backend, request.mlir_profile) {
         (Some(c), _) => Some(c.profile.as_str()),
-        (None, Some(explicit)) if request.files.mlir.is_some() => Some(explicit),
+        (None, Some(explicit)) if mlir_path.is_some() => Some(explicit),
         _ => None,
     };
     if let Some(profile) = precheck_profile {
@@ -380,8 +478,8 @@ pub fn compile_translated_module(
             )));
         }
         (Some(c), _) => Some(c.profile.as_str()),
-        (None, Some(explicit)) if request.files.mlir.is_some() => Some(explicit),
-        (None, _) if request.files.mlir.is_some() => Some(CUTLASS_FULL_CUTE_MLIR22_PROFILE),
+        (None, Some(explicit)) if mlir_path.is_some() => Some(explicit),
+        (None, _) if mlir_path.is_some() => Some(CUTLASS_FULL_CUTE_MLIR22_PROFILE),
         (None, _) => None,
     };
     verify_source_for_backend(ctx, module, effective_mlir_profile)?;
@@ -403,10 +501,14 @@ pub fn compile_translated_module(
     } else {
         None
     };
-    if let Some(path) = request.files.mlir {
-        validate_cutlass_mlir_output_path(path, &request.files)?;
+    if let Destination::Files(files, _) = request.destination
+        && let Some(path) = mlir_path
+    {
+        validate_cutlass_mlir_output_path(path, &files)?;
     }
-    if let Some(config) = request.cutlass_backend {
+    if let (Some(config), Destination::Files(files, _)) =
+        (request.cutlass_backend, request.destination)
+    {
         validate_cutlass_compile_policy(request.backend, request.debug_kind)?;
         if matches!(
             request.output_policy,
@@ -422,11 +524,11 @@ pub fn compile_translated_module(
         let rendered = cutlass_rendered
             .as_ref()
             .expect("the selected CUTLASS backend always renders its input");
-        remove_stale_files(request.files.stale_before_export)?;
+        remove_stale_files(files.stale_before_export)?;
         if request.trace.verbose {
             request.trace.emit(format!(
                 "\n=== Running official CUTLASS compiler → {} ===",
-                request.files.cubin.display()
+                files.cubin.display()
             ));
         }
         let generated = compile_to_cubin(
@@ -434,32 +536,32 @@ pub fn compile_translated_module(
             &rendered.text,
             &rendered.target,
             request.expected_kernels,
-            request.files.cubin,
-            request.files.mlir,
+            files.cubin,
+            mlir_path,
         )?;
         for diagnostic in &generated.diagnostics {
             request.trace.emit(diagnostic);
         }
         if request.trace.verbose {
-            if let Some(path) = request.files.mlir {
+            if let Some(path) = mlir_path {
                 request
                     .trace
                     .emit(format!("CUTLASS MLIR written to {}", path.display()));
             }
             request.trace.emit(format!(
                 "✓ cubin written to {} (target: {})",
-                request.files.cubin.display(),
+                files.cubin.display(),
                 rendered.target
             ));
         }
-        return Ok(ModulePipelineOutput {
+        return Ok(PipelineResult::Files(ModulePipelineOutput {
             artifact_kind: ModuleArtifactKind::Cubin,
             target: rendered.target.clone(),
             diagnostics: generated.diagnostics,
             warnings,
-        });
+        }));
     }
-    if let (Some(path), Some(rendered)) = (request.files.mlir, cutlass_rendered.as_ref()) {
+    if let (Some(path), Some(rendered)) = (mlir_path, cutlass_rendered.as_ref()) {
         std::fs::write(path, &rendered.text).map_err(|error| {
             PipelineError::Export(format!(
                 "could not write requested CUTLASS MLIR to {}: {error}",
@@ -500,12 +602,21 @@ pub fn compile_translated_module(
     // `.extern .func __nv_*` (a cuModuleLoad-time failure) whenever the
     // linker is missing. Without either piece, libdevice kernels fall back
     // to the NVVM IR path as they did before IR-level linking existed.
-    let libdevice_path = libnvvm_sys::find_libdevice().ok();
-    let can_ir_link_libdevice = libdevice_path.is_some()
-        && match request.toolchain {
-            ToolchainPolicy::Discover => crate::llvm_tools::libdevice_ir_linking_available(backend),
-            ToolchainPolicy::Explicit(toolchain) => toolchain.llvm_link.is_some(),
-        };
+    let (libdevice_path, can_ir_link_libdevice) = match request.destination {
+        Destination::Files(_, toolchain) => {
+            let path = libnvvm_sys::find_libdevice().ok();
+            let available = path.is_some()
+                && match toolchain {
+                    ToolchainPolicy::Discover => {
+                        crate::llvm_tools::libdevice_ir_linking_available(backend)
+                    }
+                    ToolchainPolicy::Explicit(toolchain) => toolchain.llvm_link.is_some(),
+                };
+            (path, available)
+        }
+        // The consumer supplies bitcode when needed. Keep the NVPTX ABI.
+        Destination::LlvmIr(_) => (None, false),
+    };
 
     // Choose the intrinsic ABI while calls are still typed MIR. Generated
     // intrinsics may have different LLVM signatures for `llc` and libNVVM, so
@@ -653,12 +764,14 @@ pub fn compile_translated_module(
     }
 
     if let OutputPolicy::SelfContainedPtx { allow_libdevice } = request.output_policy {
-        if let Some(error) = libdevice_availability_error(
-            allow_libdevice,
-            needs_libdevice,
-            can_ir_link_libdevice,
-            libdevice_path.is_some(),
-        ) {
+        if matches!(request.destination, Destination::Files(..))
+            && let Some(error) = libdevice_availability_error(
+                allow_libdevice,
+                needs_libdevice,
+                can_ir_link_libdevice,
+                libdevice_path.is_some(),
+            )
+        {
             return Err(error);
         }
         let symbols = unlinkable_symbols(unresolved_external_symbols(ctx, module), allow_libdevice);
@@ -666,6 +779,39 @@ pub fn compile_translated_module(
             return Err(PipelineError::UnsupportedLinking { symbols });
         }
     }
+
+    let (files, toolchain_policy) = match request.destination {
+        Destination::Files(files, policy) => (files, policy),
+        Destination::LlvmIr(major) => {
+            let exported = render_exported_llvm_ir(
+                ctx,
+                module,
+                request.device_externs,
+                ExportTarget::Ptx(backend.ptx_pointer_width),
+                DebugExport {
+                    kind: request.debug_kind,
+                    function_local_static_placement: function_local_static_placement_for_llc(Some(
+                        major,
+                    )),
+                },
+            )?;
+            let input = crate::target::detect_module_requirements_in_llvm_text(&exported.llvm_ir);
+            let (target, requirements, _) = crate::ptx::resolve_ptx_input(
+                &validated,
+                input,
+                &generated_requirements,
+                Some(major),
+            )?;
+            return Ok(PipelineResult::LlvmIr(LlvmIrOutput {
+                exported,
+                target,
+                requirements,
+                generated: generated_requirements,
+                needs_libdevice,
+                warnings,
+            }));
+        }
+    };
 
     if request.trace.verbose {
         let mode = if emit_nvvm_ir { "NVVM IR" } else { "PTX" };
@@ -681,7 +827,7 @@ pub fn compile_translated_module(
     let ptx_toolchain: Option<&LlvmToolchain> = if emit_nvvm_ir {
         None
     } else {
-        Some(match request.toolchain {
+        Some(match toolchain_policy {
             ToolchainPolicy::Explicit(toolchain) => toolchain,
             ToolchainPolicy::Discover => {
                 &*discovered_toolchain.insert(discover_llvm_toolchain(backend)?)
@@ -693,7 +839,7 @@ pub fn compile_translated_module(
         |toolchain| function_local_static_placement_for_llc(toolchain.llc_major),
     );
 
-    remove_stale_files(request.files.stale_before_export)?;
+    remove_stale_files(files.stale_before_export)?;
     // `nvvm_dialect` is resolved exactly when `emit_nvvm_ir` holds.
     let export_target = nvvm_dialect.map_or(
         ExportTarget::Ptx(backend.ptx_pointer_width),
@@ -703,7 +849,7 @@ pub fn compile_translated_module(
         ctx,
         module,
         request.device_externs,
-        request.files.llvm_ir,
+        files.llvm_ir,
         export_target,
         DebugExport {
             kind: request.debug_kind,
@@ -711,10 +857,9 @@ pub fn compile_translated_module(
         },
     )?;
     if request.trace.verbose {
-        request.trace.emit(format!(
-            "LLVM IR written to {}",
-            request.files.llvm_ir.display()
-        ));
+        request
+            .trace
+            .emit(format!("LLVM IR written to {}", files.llvm_ir.display()));
     }
 
     if emit_nvvm_ir {
@@ -728,14 +873,14 @@ pub fn compile_translated_module(
                 "\n=== Skipping llc ({reason}); consumer owns libNVVM/nvJitLink build ==="
             ));
         }
-        return Ok(ModulePipelineOutput {
+        return Ok(PipelineResult::Files(ModulePipelineOutput {
             artifact_kind: ModuleArtifactKind::NvvmIr,
             target: nvvm_target
                 .expect("NVVM target was resolved before export")
                 .sm(),
             diagnostics: Vec::new(),
             warnings,
-        });
+        }));
     }
 
     if request.trace.verbose {
@@ -747,12 +892,12 @@ pub fn compile_translated_module(
         None
     };
     let ptx_module = PtxModule {
-        llvm_ir: request.files.llvm_ir,
-        output: request.files.ptx,
+        llvm_ir: files.llvm_ir,
+        output: files.ptx,
         public_symbols: &exported.public_symbols,
     };
     let toolchain = ptx_toolchain.expect("the PTX toolchain is resolved before export");
-    let generated = match request.toolchain {
+    let generated = match toolchain_policy {
         ToolchainPolicy::Discover => generate_ptx_discovered(
             ptx_module,
             request.debug_kind,
@@ -781,16 +926,16 @@ pub fn compile_translated_module(
     // legitimate: that consumer owns a later libNVVM/nvJitLink step and
     // resolves it there, so this check must not run for that policy.
     if matches!(request.output_policy, OutputPolicy::SelfContainedPtx { .. }) {
-        let ptx_text = std::fs::read_to_string(request.files.ptx).map_err(|error| {
+        let ptx_text = std::fs::read_to_string(files.ptx).map_err(|error| {
             PipelineError::PtxGeneration(format!(
                 "failed to read generated PTX to check for unresolved libdevice symbols ({}): {error}",
-                request.files.ptx.display()
+                files.ptx.display()
             ))
         })?;
         let unresolved = unresolved_libdevice_ptx_declarations(&ptx_text).map_err(|error| {
             PipelineError::PtxGeneration(format!(
                 "failed to parse generated PTX to check for unresolved libdevice symbols ({}): {error}",
-                request.files.ptx.display()
+                files.ptx.display()
             ))
         })?;
         if !unresolved.is_empty() {
@@ -803,16 +948,16 @@ pub fn compile_translated_module(
     if request.trace.verbose {
         request.trace.emit(format!(
             "✓ PTX written to {} (target: {})",
-            request.files.ptx.display(),
+            files.ptx.display(),
             generated.target
         ));
     }
-    Ok(ModulePipelineOutput {
+    Ok(PipelineResult::Files(ModulePipelineOutput {
         artifact_kind: ModuleArtifactKind::Ptx,
         target: generated.target,
         diagnostics: generated.diagnostics,
         warnings,
-    })
+    }))
 }
 
 /// The refusal for [`PtxPointerWidth::Wide`] on a route other than `llc`.

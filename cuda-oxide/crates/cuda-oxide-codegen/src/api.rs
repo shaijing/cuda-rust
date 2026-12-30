@@ -107,11 +107,13 @@ pub enum Linking {
     /// Link `libdevice.10.bc` into the module at the LLVM IR level, resolving
     /// `__nv_*` calls before `llc` runs. Unresolved symbols that are not
     /// libdevice are still rejected, and the output is still a single
-    /// self-contained PTX artifact.
+    /// self-contained PTX artifact. For LLVM export, the caller owns the
+    /// link when [`LlvmArtifact::needs_libdevice`] returns true.
     Libdevice,
 }
 
-/// Typed options for one standalone PTX compilation.
+/// Shared options for standalone PTX compilation and LLVM IR export.
+/// The LLVM optimization level is applied only by the PTX path.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct CompileOptions {
@@ -126,6 +128,46 @@ pub struct CompileOptions {
 }
 
 impl CompileOptions {
+    /// Check invariants shared by LLVM export and PTX compilation.
+    /// Only the latter needs a runnable optimizer.
+    fn validate(&self) -> Result<(), CompileError> {
+        if self.debug_info == DebugInfo::Full && self.optimization != Optimization::None {
+            return Err(CompileError::InvalidOptions {
+                message: "full variable debug information requires Optimization::None".to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Select the debug metadata policy before MIR preparation.
+    /// Full debug preserves locals and changes the minimum PTX ISA.
+    fn debug_kind(&self) -> DebugKind {
+        match self.debug_info {
+            DebugInfo::None => DebugKind::Off,
+            DebugInfo::Full => DebugKind::Full,
+        }
+    }
+
+    /// Use identical lowering options for both standalone outputs.
+    /// Neither route inherits ambient CLI overrides.
+    fn backend_options(&self) -> BackendOptions {
+        BackendOptions {
+            iket: crate::options::IketInstrumentation::Auto,
+            target_arch: Some(self.target.sm()),
+            target_arch_source: "the requested Target",
+            device_arch_hint: None,
+            no_opt: self.optimization == Optimization::None,
+            no_fma: !self.fma_contraction,
+            no_auto_unroll: !self.auto_unroll,
+            ptx_pointer_width: crate::options::PtxPointerWidth::Short,
+            verbose: self.verbose,
+            llc_override: None,
+            opt_override: None,
+            mir_pass_pipeline: self.mir_pass_pipeline.clone(),
+            module_disambiguator: None,
+        }
+    }
+
     /// Create optimized, non-debug options for `target`.
     pub fn new(target: Target) -> Self {
         Self {
@@ -603,6 +645,18 @@ impl Compiler {
         &self.toolchain
     }
 
+    /// Consume a module and export NVPTX LLVM IR for this compiler's LLVM major.
+    /// No tools run during export, even when the options specify O2.
+    /// Use the free [`lower_to_llvm_ir`] function to skip tool discovery entirely.
+    pub fn lower_to_llvm_ir(
+        &self,
+        module: CodegenModule,
+        options: &CompileOptions,
+    ) -> Result<LlvmArtifact, CompileError> {
+        let major = self.toolchain.inner.llc_major.expect("validated toolchain");
+        lower_to_llvm_ir(module, options, major)
+    }
+
     /// Compile a module without modifying its caller-visible IR.
     ///
     /// Compiling clones the input first, so `module` is unchanged and may be
@@ -652,11 +706,7 @@ impl Compiler {
         options: &CompileOptions,
         toolchain: &Toolchain,
     ) -> Result<(), CompileError> {
-        if options.debug_info == DebugInfo::Full && options.optimization != Optimization::None {
-            return Err(CompileError::InvalidOptions {
-                message: "full variable debug information requires Optimization::None".to_string(),
-            });
-        }
+        options.validate()?;
         if options.optimization == Optimization::O2 && toolchain.inner.opt.is_none() {
             return Err(CompileError::OptimizationUnavailable {
                 message:
@@ -673,29 +723,12 @@ impl Compiler {
         module: pliron::context::Ptr<Operation>,
         options: &CompileOptions,
     ) -> Result<Compilation, CompileError> {
-        let debug_kind = match options.debug_info {
-            DebugInfo::None => DebugKind::Off,
-            DebugInfo::Full => DebugKind::Full,
-        };
+        let debug_kind = options.debug_kind();
         let scratch = ScratchDirectory::new()?;
         let ll_path = scratch.path().join("module.ll");
         let ptx_path = scratch.path().join("module.ptx");
         let cubin_path = scratch.path().join("module.cubin");
-        let backend_options = BackendOptions {
-            iket: crate::options::IketInstrumentation::Auto,
-            target_arch: Some(options.target.sm()),
-            target_arch_source: "the requested Target",
-            device_arch_hint: None,
-            no_opt: options.optimization == Optimization::None,
-            no_fma: !options.fma_contraction,
-            no_auto_unroll: !options.auto_unroll,
-            ptx_pointer_width: crate::options::PtxPointerWidth::Short,
-            verbose: options.verbose,
-            llc_override: None,
-            opt_override: None,
-            mir_pass_pipeline: options.mir_pass_pipeline.clone(),
-            module_disambiguator: None,
-        };
+        let backend_options = options.backend_options();
         let request = ModulePipelineRequest::for_standalone_ptx(
             &backend_options,
             debug_kind,
@@ -735,13 +768,7 @@ impl Compiler {
                     .into_iter()
                     .map(|message| Diagnostic::note(CompilationStage::Codegen, message)),
             );
-            diagnostics.extend(generated.warnings.into_iter().map(|warning| {
-                let message = match &warning.location {
-                    Some(location) => format!("{} ({location})", warning.message),
-                    None => warning.message,
-                };
-                Diagnostic::warning(CompilationStage::MirPreparation, message)
-            }));
+            diagnostics.extend(generated.warnings.into_iter().map(mir_warning));
             diagnostics.push(Diagnostic::note(
                 CompilationStage::Codegen,
                 format!("generated PTX for {target}"),
@@ -826,6 +853,151 @@ mod scratch_directory_tests {
             "scratch directory mode was {:#o}",
             mode & 0o777
         );
+    }
+}
+
+/// Preserve the source location of an unfulfilled loop hint.
+/// Both standalone outputs report these during MIR preparation.
+fn mir_warning(warning: mir_transforms::unroll::HintWarning) -> Diagnostic {
+    let message = match warning.location {
+        Some(location) => format!("{} ({location})", warning.message),
+        None => warning.message,
+    };
+    Diagnostic::warning(CompilationStage::MirPreparation, message)
+}
+
+/// Consume a module and return textual NVPTX LLVM IR before LLVM linking
+/// and optimization. Pass the major of the LLVM library that will read it.
+/// This entry point needs no [`Toolchain`], scratch files or external programs.
+///
+/// MIR preparation and option validation follow [`Compiler::compile_owned`].
+/// The caller owns LLVM passes, PTX emission and, with [`Linking::Libdevice`],
+/// resolution of any remaining CUDA math calls. Other externs are rejected.
+pub fn lower_to_llvm_ir(
+    mut module: CodegenModule,
+    options: &CompileOptions,
+    llvm_major: u32,
+) -> Result<LlvmArtifact, CompileError> {
+    options.validate()?;
+    validate_llvm_major("downstream LLVM", Some(llvm_major))?;
+    let root = module.module.get_operation();
+    validate_live_module_op(root, &module.context)?;
+    let debug_kind = options.debug_kind();
+    let output = crate::pipeline::lower_module_to_llvm_ir(
+        &mut module.context,
+        root,
+        &options.backend_options(),
+        debug_kind,
+        options.linking == Linking::Libdevice,
+        llvm_major,
+    )?;
+    let feature = crate::ptx::checked_ptx_feature(
+        &output.target,
+        output.requirements.ptx_isa,
+        Some(llvm_major),
+        debug_kind,
+    )?;
+    Ok(LlvmArtifact {
+        exported: output.exported,
+        target: Target(output.target),
+        needs_libdevice: output.needs_libdevice,
+        diagnostics: output.warnings.into_iter().map(mir_warning).collect(),
+        requirements: output.requirements,
+        generated: output.generated,
+        llvm_major,
+        debug_kind,
+        feature,
+    })
+}
+
+/// Owned LLVM IR and the NVPTX code generation contract for one module.
+/// The result contains no handles into the consumed Pliron context.
+#[derive(Clone, Debug)]
+pub struct LlvmArtifact {
+    /// Text and external roots from the same export.
+    /// Preserve these roots during internalization.
+    exported: llvm_export::export::ExportedModule,
+    /// Validated architecture, including any family suffix.
+    /// Use this as the NVPTX target CPU.
+    target: Target,
+    /// Whether the downstream linker must supply CUDA math definitions.
+    /// This is based on actual calls after MIR lowering.
+    needs_libdevice: bool,
+    /// Warnings from the shared preparation passes.
+    /// LLVM itself has not run yet.
+    diagnostics: Vec<Diagnostic>,
+    /// Hardware and PTX requirements from the original LLVM IR.
+    /// These remain binding after optimization.
+    requirements: crate::target::ModuleRequirements,
+    /// Typed intrinsic requirements from before lowering.
+    /// Some of these are lost in the textual representation.
+    generated: crate::generated::GeneratedModuleRequirements,
+    /// Major version of the consuming LLVM.
+    /// Used to check feature availability after optimization.
+    llvm_major: u32,
+    /// Metadata policy chosen for this export.
+    /// Full debug raises the PTX floor.
+    debug_kind: DebugKind,
+    /// Optional PTX ISA override for the original module.
+    /// Recompute after linking or optimization.
+    feature: Option<&'static str>,
+}
+
+impl LlvmArtifact {
+    /// Borrow the LLVM assembly for a memory-buffer parser.
+    /// The text includes the NVPTX triple and short-pointer data layout.
+    pub fn llvm_ir(&self) -> &str {
+        &self.exported.llvm_ir
+    }
+
+    /// Take the LLVM assembly without copying it.
+    /// Read any required target and linking metadata first.
+    pub fn into_llvm_ir(self) -> String {
+        self.exported.llvm_ir
+    }
+
+    /// Return the validated CUDA architecture for the target machine.
+    /// Use [`Target::sm`] to retain its suffix.
+    pub fn target(&self) -> &Target {
+        &self.target
+    }
+
+    /// Symbols whose definitions must stay externally visible.
+    /// This includes entry kernels and host-visible globals.
+    pub fn public_symbols(&self) -> &[String] {
+        &self.exported.public_symbols
+    }
+
+    /// True when the caller must resolve CUDA math calls in the IR.
+    /// Export never reads or links libdevice bitcode.
+    pub fn needs_libdevice(&self) -> bool {
+        self.needs_libdevice
+    }
+
+    /// Optional NVPTX target feature such as `+ptx78` for this IR.
+    /// `None` means the target's default PTX version suffices.
+    pub fn ptx_feature(&self) -> Option<&'static str> {
+        self.feature
+    }
+
+    /// Validate the final LLVM text after downstream linking or optimization.
+    /// Use the returned feature for emission in place of [`Self::ptx_feature`].
+    /// This checks target requirements only, not symbol resolution or IR syntax.
+    pub fn ptx_feature_for(&self, final_ir: &str) -> Result<Option<&'static str>, CompileError> {
+        Ok(crate::ptx::final_ptx_feature(
+            &self.target.0,
+            self.requirements,
+            crate::target::detect_module_requirements_in_llvm_text(final_ir),
+            &self.generated,
+            Some(self.llvm_major),
+            self.debug_kind,
+        )?)
+    }
+
+    /// Read non-fatal diagnostics from the lowering pipeline.
+    /// Failures are returned separately as [`CompileError`].
+    pub fn diagnostics(&self) -> &[Diagnostic] {
+        &self.diagnostics
     }
 }
 

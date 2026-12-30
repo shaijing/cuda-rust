@@ -622,19 +622,14 @@ pub(crate) fn generate_ptx_with_toolchain(
     )
 }
 
-fn generate_ptx_impl(
-    module: PtxModule<'_>,
-    debug_kind: DebugKind,
-    backend: PtxBackend<'_>,
-    strict_optimization: bool,
-    diagnostic_sink: Option<fn(&str)>,
-    libdevice_path: Option<&Path>,
-) -> Result<GeneratedPtx, PipelineError> {
-    let PtxBackend {
-        options: validated,
-        toolchain,
-        generated,
-    } = backend;
+/// Validate the source module before any link or optimization can erase
+/// evidence of its intrinsic and architecture requirements.
+pub(crate) fn resolve_ptx_input(
+    validated: &ValidatedBackendOptions<'_>,
+    input: ModuleRequirements,
+    generated: &GeneratedModuleRequirements,
+    llvm_major: Option<u32>,
+) -> Result<(cuda_target_spec::CudaArch, ModuleRequirements, &'static str), PipelineError> {
     let opts = validated.options();
     // Explicit, hard override: `--arch` or a caller-set `opts.target_arch`.
     let explicit_override = opts.target_arch.clone();
@@ -642,11 +637,8 @@ fn generate_ptx_impl(
     // `cargo oxide run`. Used only when that GPU can actually run the kernel.
     let device_hint = validated.device_arch();
 
-    let requirements = merge_generated_module_requirements(
-        detect_module_requirements_in_llvm_file(module.llvm_ir)?,
-        generated,
-    )
-    .map_err(PipelineError::PtxGeneration)?;
+    let requirements = merge_generated_module_requirements(input, generated)
+        .map_err(PipelineError::PtxGeneration)?;
     let detected = requirements.features;
 
     // Resolve the final target:
@@ -668,20 +660,79 @@ fn generate_ptx_impl(
         merge_generated_module_requirements_for_target(requirements, generated, &target)
             .map_err(PipelineError::PtxGeneration)?;
 
+    validate_target_for_llvm_major(&target, llvm_major).map_err(PipelineError::PtxGeneration)?;
+
+    Ok((target, requirements, target_source))
+}
+
+/// Combine the original requirements with those of the final LLVM module.
+/// Optimizations can introduce operations that require a newer PTX ISA.
+pub(crate) fn final_ptx_feature(
+    target: &cuda_target_spec::CudaArch,
+    requirements: ModuleRequirements,
+    llc_requirements: ModuleRequirements,
+    generated: &GeneratedModuleRequirements,
+    llvm_major: Option<u32>,
+    debug_kind: DebugKind,
+) -> Result<Option<&'static str>, PipelineError> {
+    let requirements = merge_module_requirements(requirements, llc_requirements);
+    let requirements =
+        merge_generated_module_requirements_for_target(requirements, generated, target)
+            .map_err(PipelineError::PtxGeneration)?;
+    validate_target_features(target, requirements.features).map_err(|reason| {
+        PipelineError::TargetSelection {
+            target: target.sm(),
+            reason: format!("{reason} (requirements from the final LLVM input)"),
+        }
+    })?;
+    checked_ptx_feature(target, requirements.ptx_isa, llvm_major, debug_kind)
+}
+
+/// Check the requested ISA against the consuming LLVM release.
+/// Both initial export and final code generation need the debug floor.
+pub(crate) fn checked_ptx_feature(
+    target: &cuda_target_spec::CudaArch,
+    ptx_isa: PtxIsaRequirement,
+    llvm_major: Option<u32>,
+    debug_kind: DebugKind,
+) -> Result<Option<&'static str>, PipelineError> {
+    let ptx_isa = ptx_isa_with_debug_floor(ptx_isa, debug_kind);
+    validate_ptx_isa_for_llvm_major(ptx_isa, llvm_major).map_err(PipelineError::PtxGeneration)?;
+    required_ptx_feature(target, ptx_isa).map_err(PipelineError::PtxGeneration)
+}
+
+fn generate_ptx_impl(
+    module: PtxModule<'_>,
+    debug_kind: DebugKind,
+    backend: PtxBackend<'_>,
+    strict_optimization: bool,
+    diagnostic_sink: Option<fn(&str)>,
+    libdevice_path: Option<&Path>,
+) -> Result<GeneratedPtx, PipelineError> {
+    let PtxBackend {
+        options: validated,
+        toolchain,
+        generated,
+    } = backend;
+    let opts = validated.options();
+    let (target, requirements, target_source) = resolve_ptx_input(
+        validated,
+        detect_module_requirements_in_llvm_file(module.llvm_ir)?,
+        generated,
+        toolchain.llc_major,
+    )?;
     let mut diagnostics = Vec::new();
     if opts.verbose {
         record_diagnostic(
             &mut diagnostics,
             diagnostic_sink,
             format!(
-                "Target: {} (from {target_source}; detected {detected:?})",
-                target.sm()
+                "Target: {} (from {target_source}; detected {:?})",
+                target.sm(),
+                requirements.features
             ),
         );
     }
-
-    validate_target_for_llvm_major(&target, toolchain.llc_major)
-        .map_err(PipelineError::PtxGeneration)?;
 
     // Link libdevice at the IR level when the kernel uses `__nv_*` calls.
     // This resolves (and later inlines) CUDA math functions without forcing
@@ -762,19 +813,14 @@ fn generate_ptx_impl(
         }
     }
 
-    let llc_requirements = detect_module_requirements_in_llvm_file(llc_input)?;
-    let requirements = merge_module_requirements(requirements, llc_requirements);
-    let requirements =
-        merge_generated_module_requirements_for_target(requirements, generated, &target)
-            .map_err(PipelineError::PtxGeneration)?;
-    validate_target_features(&target, requirements.features).map_err(|reason| {
-        PipelineError::TargetSelection {
-            target: target.sm(),
-            reason: format!("{reason} (requirements from the final LLVM input)"),
-        }
-    })?;
-    validate_ptx_isa_for_llvm_major(requirements.ptx_isa, toolchain.llc_major)
-        .map_err(PipelineError::PtxGeneration)?;
+    let feature = final_ptx_feature(
+        &target,
+        requirements,
+        detect_module_requirements_in_llvm_file(llc_input)?,
+        generated,
+        toolchain.llc_major,
+        debug_kind,
+    )?;
 
     let llc_desc = if toolchain.llc_from_env {
         format!("llc_override ({})", toolchain.llc_path)
@@ -799,12 +845,7 @@ fn generate_ptx_impl(
 
     let mut llc_cmd = std::process::Command::new(&toolchain.llc_path);
     llc_cmd.args(base_llc_args(&target.sm(), opts.ptx_pointer_width));
-    if let Some(feature) = required_ptx_feature(
-        &target,
-        ptx_isa_with_debug_floor(requirements.ptx_isa, debug_kind),
-    )
-    .map_err(PipelineError::PtxGeneration)?
-    {
+    if let Some(feature) = feature {
         llc_cmd.arg(format!("-mattr={feature}"));
     }
     // Full-debug (`-G`-style): run llc at -O0 so its own mem2reg/SROA does not

@@ -1102,7 +1102,9 @@ pub fn detect_features_in_llvm_text(contents: &str) -> DetectedFeatures {
     features
 }
 
-pub(super) fn detect_module_requirements_in_llvm_text(contents: &str) -> ModuleRequirements {
+/// Detect the PTX ISA floor and hardware features from LLVM assembly.
+/// Use the same scan for in-memory export and file-based compilation.
+pub(crate) fn detect_module_requirements_in_llvm_text(contents: &str) -> ModuleRequirements {
     let mut ptx_isa = PtxIsaRequirement::Default;
     if contains_packed_f16_atomic_features(contents) {
         ptx_isa = ptx_isa.max(PtxIsaRequirement::new(62));
